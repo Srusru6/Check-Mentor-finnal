@@ -1,0 +1,32 @@
+# Secrets and personal data
+.env
+.env.*
+!.env.example
+raw_data/
+temple/
+mnote.txt
+
+# Runtime artifacts and local workspaces
+.git/
+.github/
+.idea/
+.vscode/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+env/
+data/
+output/
+log/
+logs/
+cache/
+state/
+runtime/
+workspace/
+execution_logs/
+*.pdf
+*.zip

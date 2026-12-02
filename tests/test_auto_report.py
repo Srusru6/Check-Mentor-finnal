@@ -16,6 +16,7 @@ class _FakeOrchestrator:
                 "test_mode": test_mode,
                 "data_root": str(data_root),
                 "output_language": output_language,
+                "teacher_requirements": teacher_requirements,
             }
         )
         self.professor_name = professor_name
@@ -57,5 +58,41 @@ def test_run_pdf_report_end_to_end_with_fake_orchestrator(tmp_path, monkeypatch)
     assert summary["status"] == "success"
     assert summary["counts"]["main"] == 1
     assert Path(summary["report"]).exists()
+    assert summary["dashboard"] and Path(summary["dashboard"]).exists()
     assert Path(summary["run_log"]).exists()
     assert _FakeOrchestrator.calls[-1]["output_language"] == "Chinese"
+    assert (tmp_path / "data" / "demo" / "submission_snapshot.json").is_file()
+
+
+def test_regenerate_report_reuses_existing_data(tmp_path, monkeypatch):
+    data_root = tmp_path / "data" / "demo"
+    (data_root / "main").mkdir(parents=True)
+    (data_root / "main" / "p1.md").write_text("# Paper\n", encoding="utf-8")
+    (data_root / "metadata_items.json").write_text(
+        json.dumps({"p1.md": {"title": "Paper"}}), encoding="utf-8"
+    )
+    (data_root / "teacher_requirements.md").write_text(
+        "## 教师要求\n\n聚焦量子输运。", encoding="utf-8"
+    )
+    (data_root / "ingestion_manifest.json").write_text(
+        json.dumps({"counts": {"main": 1, "ref1": 0, "cited": 0}}),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(auto_report.config, "OUTPUT_DIR", tmp_path / "output")
+    monkeypatch.setattr(
+        "core.workflow_orchestrator.WorkflowOrchestrator", _FakeOrchestrator
+    )
+
+    summary = auto_report.regenerate_report(
+        "demo", workspace_root=tmp_path, test_mode=True
+    )
+
+    assert summary["module"] == "regenerate"
+    assert summary["status"] == "success"
+    assert summary["counts"]["main"] == 1
+    assert Path(summary["report"]).exists()
+    assert summary["dashboard"] and Path(summary["dashboard"]).exists()
+    call = _FakeOrchestrator.calls[-1]
+    assert "聚焦量子输运" in call["teacher_requirements"]
+    assert call["test_mode"] is True

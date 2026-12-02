@@ -1,0 +1,25 @@
+services:
+  check-mentor:
+    build: .
+    image: check-mentor:1.0
+    env_file:
+      - .env
+    environment:
+      CHECK_MENTOR_WORKSPACE: /app/workspace
+      # Optional: require a Bearer token for upload / job APIs.
+      CHECK_MENTOR_API_TOKEN: ${CHECK_MENTOR_API_TOKEN:-}
+    ports:
+      - "${CHECK_MENTOR_PORT:-8000}:8000"
+    volumes:
+      - checkmentor_workspace:/app/workspace
+      - checkmentor_output:/app/output
+      - checkmentor_log:/app/log
+      - checkmentor_cache:/app/cache
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+volumes:
+  checkmentor_workspace:
+  checkmentor_output:
+  checkmentor_log:
+  checkmentor_cache:

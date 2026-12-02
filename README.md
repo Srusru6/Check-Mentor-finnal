@@ -34,8 +34,13 @@ in your target language.
   in one run.
 - **Official report mode** — teacher-provided requirements rank above paper
   analysis in every prompt; formal public-facing style, no web-research chapter.
+- **Original-paper grounding** — every local PDF is converted to Markdown; entries
+  with only a DOI, arXiv ID, or link are downloaded first, then converted, so the
+  analysis always uses the paper's full text rather than a submission note.
 - **Content-addressed caching** — PDF conversion results are cached by SHA-1 and
   reused across runs.
+- **Deployable web service** — FastAPI upload/job APIs, a browser UI, Dockerfile
+  and Compose setup, optional API-token protection, and persistent job state.
 
 ## How It Works
 
@@ -44,6 +49,8 @@ in your target language.
                      │
                      ▼
         core/ingestion.py  ·  input adapters
+        local PDF → Markdown
+        DOI / arXiv / link → download PDF → Markdown
         parse → deduplicate → enrich metadata
                      │
                      ▼
@@ -122,6 +129,10 @@ that gateway's model identifiers.
 | `GEMINI_API_KEY` | No | — | Optional synthesis-first model |
 | `DASHSCOPE_API_KEY` | No | — | Optional fallback when `LLM_FALLBACK_MODEL` is empty |
 | `REPORT_OFFICIAL` | No | `1` | Official public-report style; suppresses the web-research chapter |
+| `FETCH_PAPER_PDFS` | No | `1` | Download open-access PDFs for DOI/arXiv-only entries |
+| `PAPER_FETCH_TIMEOUT` | No | `30` | Per-request timeout (seconds) for PDF downloads |
+| `PAPER_FETCH_MAX_BYTES` | No | `83886080` | Reject PDFs larger than this |
+| `UNPAYWALL_EMAIL` | No | `OPENALEX_MAILTO` | Contact email for the Unpaywall API |
 | `WEB_RESEARCH` | No | `1` | Set `0` to disable public web research |
 | `WEB_RESEARCH_MAX_PAPERS` | No | `8` | Papers looked up in OpenAlex |
 | `WEB_RESEARCH_MAX_QUERIES` | No | `6` | Model-generated search queries |
@@ -131,6 +142,11 @@ that gateway's model identifiers.
 | `TAVILY_API_KEY` | No | — | Optional general web search provider |
 | `MINERU_TOKEN` | No | — | OCR for scanned PDFs |
 | `CHECK_MENTOR_OFFLINE` | No | — | `1` disables Crossref / arXiv / OpenAlex / Tavily |
+| `CHECK_MENTOR_WORKSPACE` | No | repo root | Workspace for `data/`, `output/`, `log/`, job state |
+| `CHECK_MENTOR_API_TOKEN` | No | — | Require `Bearer` token for upload / job APIs |
+| `CHECK_MENTOR_MAX_UPLOAD_MB` | No | `200` | Total upload size cap per job |
+| `CHECK_MENTOR_JOB_WORKERS` | No | `1` | Background job concurrency |
+| `CHECK_MENTOR_KEEP_UPLOADS` | No | `0` | Keep uploaded files after a job (debugging) |
 
 `.env` is git-ignored. Never commit real credentials.
 
@@ -154,20 +170,39 @@ python main.py pdf --input "papers/scans" --teacher "Zhang San" --use-mineru aut
 
 # Batch: every teacher submission under raw_data/
 python main.py pdf --input "raw_data" --all
+
+# Rebuild the visual dashboard from existing analysis results
+python main.py dashboard --teacher "Zhang San"
+python main.py dashboard --teacher "Zhang San" --open
 ```
+
+### Visual Dashboard
+
+Every `pdf` run also writes `output/<teacher>_dashboard.html` — a
+self-contained, offline-friendly page with KPI cards, the publication-year
+distribution, venue and core-journal breakdown, research directions, hot
+topics, undergraduate project ideas, top-paper radar charts, and the full
+paper list with DOI links.
+
+The file embeds all CSS and SVG inline: no CDN, external fonts, or tracking
+scripts. Open it directly in a browser or share it as-is. Rebuild it without
+re-running the models via `python main.py dashboard --teacher <name>`.
 
 ### Output
 
 | Path | Contents |
 |---|---|
 | `output/<teacher>_final_report.md` | Final report |
+| `output/<teacher>_dashboard.html` | Self-contained visual dashboard |
 | `output/<teacher>_report_run.json` | Run summary (counts, input, timestamps) |
+| `output/<teacher>_regenerate_run.json` | One-click regeneration summary (web service) |
 | `output/pdf_report_batch.json` | Batch summary (`--all`) |
 | `data/<teacher>/main/` | Core publications (Markdown) |
 | `data/<teacher>/ref1/` | Related reference papers |
 | `data/<teacher>/cited/` | Candidate papers for project ideas |
 | `data/<teacher>/metadata_items.json` | Enriched metadata |
 | `data/<teacher>/ingestion_manifest.json` | Ingestion record |
+| `data/<teacher>/submission_snapshot.json` | Original submission snapshot for review |
 
 Existing manually curated Markdown files are preserved unless `--force` is used.
 
@@ -244,6 +279,23 @@ per bundle), failures do not stop the remaining teachers, and a summary is
 written to `output/pdf_report_batch.json`. Without `--all`, a folder containing
 multiple submissions raises an error asking you to select one.
 
+### Paper Acquisition and PDF → Markdown
+
+Every analysis is grounded in the original paper text:
+
+- A publication that ships a local PDF is converted with `pymupdf4llm`, falling
+  back to PyMuPDF, and optionally MinerU for scanned pages.
+- A publication that only provides a DOI, arXiv ID, or link is downloaded first.
+  Strategies, in order: explicit PDF URL → arXiv → Unpaywall / OpenAlex →
+  INSPIRE-HEP → publisher landing page → DOI direct (`Accept: application/pdf`).
+- Downloaded PDFs are cached in `cache/ingest/fetched/` and converted through the
+  same PDF → Markdown path; the teacher's importance note is kept as a prefix,
+  never as a replacement for the full text.
+- If no open-access copy is reachable, the pipeline logs the DOI and falls back
+  to the submission note so the run still completes.
+
+Set `FETCH_PAPER_PDFS=0` or `CHECK_MENTOR_OFFLINE=1` to skip downloading.
+
 ### Official Report Mode
 
 `REPORT_OFFICIAL` is enabled by default. It produces a formal, public-facing
@@ -308,6 +360,101 @@ class DocxAdapter:
 register_adapter(DocxAdapter())
 ```
 
+## Deploy as a Web Service
+
+The included FastAPI service turns the CLI into a browser-based application:
+upload a submission, run the pipeline in a background queue, then browse the
+report and dashboard. It is a single-process deployment by default.
+
+### Run locally
+
+```bash
+pip install -r requirements-server.txt
+
+export OPENAI_API_KEY="sk-..."
+export OPENAI_API_BASE="https://api.openai.com/v1"
+export CHECK_MENTOR_API_TOKEN="change-me"   # optional, recommended
+
+uvicorn server:app --host 0.0.0.0 --port 8000 --workers 1
+```
+
+Open `http://localhost:8000` for the UI, or `http://localhost:8000/docs` for the
+OpenAPI explorer.
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /` | Upload UI and teacher gallery |
+| `GET /healthz` | Liveness probe |
+| `GET /api/teachers` | Teachers with report/dashboard availability |
+| `POST /api/analyze` | Multipart upload (`files`, `teacher`, `test_mode`, `language`, `use_mineru`) → job |
+| `GET /api/jobs/{id}` | Job status, counts, artifact links |
+| `POST /api/teachers/{teacher}/generate` | One-click regeneration from existing `data/<teacher>` (no re-upload) |
+| `GET /review/{teacher}` | Submission × report review page with the generate button |
+| `GET /dashboard/{teacher}` | Self-contained visual dashboard (generated on demand) |
+| `GET /report/{teacher}` | Rendered Markdown report |
+| `GET /report/{teacher}/download` | Download the Markdown source |
+
+Operational behavior:
+
+- Jobs run one at a time in a `ThreadPoolExecutor`; state is persisted under
+  `<workspace>/runtime/jobs/`, so status survives a restart.
+- `CHECK_MENTOR_API_TOKEN` protects upload, job, review, and regenerate APIs.
+  The review page also accepts `?token=...` for browser access. Dashboard and
+  report routes are read-only and intentionally public for sharing; put the
+  whole service behind TLS and proxy-level auth if the data is private.
+- Upload file names are sanitized, teacher names are validated, and the total
+  request size is capped by `CHECK_MENTOR_MAX_UPLOAD_MB`.
+- Generated artifacts live in `output/` under the workspace; the service creates
+  missing dashboards on first request.
+- Ingestion stores `data/<teacher>/submission_snapshot.json` with the teacher's
+  profile, requirements, and per-paper importance notes. The review page compares
+  that snapshot with the generated report and flags potentially missing
+  requirements or papers. Coverage is estimated from DOI / title / keyword hits
+  and is meant as a human-review aid, not a semantic guarantee. Historical
+  workspaces without a snapshot fall back to `metadata_items.json` plus the
+  teacher requirements file.
+- “Regenerate” reuses the ingested `data/<teacher>` directory, leaves the
+  snapshot untouched, and does not require uploading the submission again.
+
+### Docker
+
+```bash
+cp .env.example .env        # fill in OPENAI_API_KEY and optionally the API token
+docker compose up -d --build
+docker compose logs -f
+```
+
+The app is exposed on `http://localhost:8000` (override with
+`CHECK_MENTOR_PORT`). Persistent named volumes:
+
+| Volume | Container path | Contents |
+|---|---|---|
+| `checkmentor_workspace` | `/app/workspace` | `data/`, `output/`, `runtime/` |
+| `checkmentor_output` | `/app/output` | Raw report output from the pipeline |
+| `checkmentor_log` | `/app/log` | Per-workflow JSON logs |
+| `checkmentor_cache` | `/app/cache` | PDF conversion / download cache |
+
+To copy artifacts out of the container:
+
+```bash
+mkdir -p docker-output
+docker compose cp check-mentor:/app/workspace/output/. ./docker-output/
+```
+
+### Reverse proxy
+
+Terminate TLS at Caddy, Nginx, or your cloud load balancer. Example Caddyfile:
+
+```caddyfile
+example.com {
+    reverse_proxy 127.0.0.1:8000
+}
+```
+
+Run **one** application worker per container: the job queue is in-process. To
+scale horizontally, replace the executor in `core/webapp.py` with an external
+queue (Celery/RQ) and move job state to shared storage.
+
 ## Other Commands
 
 ### Analyze existing data
@@ -355,10 +502,15 @@ python main.py gui
 
 ```
 Check-Mentor-finnal/
-├── main.py                    # CLI entry point (analyze / pdf / run / gui)
+├── main.py                    # CLI entry point (analyze / pdf / dashboard / run / gui)
+├── server.py                  # FastAPI production entry point
 ├── core/
 │   ├── ingestion.py           # Input adapters, PDF parsing, metadata enrichment
 │   ├── auto_report.py         # PDF -> normalized data -> report
+│   ├── paper_fetch.py         # DOI / arXiv -> open-access PDF + abstract
+│   ├── dashboard.py           # Self-contained HTML dashboard
+│   ├── review.py              # Submission snapshot × report coverage review
+│   ├── webapp.py              # Web UI, upload/job APIs, auth, job store
 │   ├── workflow_orchestrator.py
 │   ├── workflows/             # Three analysis workflows + shared base
 │   ├── final_analysis.py      # Synthesis and translation
@@ -374,6 +526,9 @@ Check-Mentor-finnal/
 ├── md2doi/                    # Citation tracking
 ├── tests/                     # pytest suite (no LLM calls)
 ├── requirements.txt
+├── requirements-server.txt
+├── Dockerfile
+├── docker-compose.yml
 ├── setup_windows_env.bat
 └── .env.example
 ```
@@ -389,8 +544,10 @@ python -m pytest -q
 
 The suite covers input adapters, alternate submission schemas and `summary.md`
 fallback, identifier extraction, deduplication, metadata handling, public web
-research (with fake HTTP), smart truncation, batch runs, and the end-to-end
-PDF → report wiring with a mocked orchestrator. No API calls are made.
+research (with fake HTTP), smart truncation, batch runs, dashboard rendering,
+submission snapshots and report-coverage review, web-service
+routes/auth/uploads/jobs/regeneration, and the end-to-end PDF → report wiring
+with a mocked orchestrator. No API calls are made.
 
 ## Security
 
@@ -398,6 +555,12 @@ PDF → report wiring with a mocked orchestrator. No API calls are made.
 - `.env`, user data, and generated reports are git-ignored.
 - Public web research is opt-out (`WEB_RESEARCH=0`) and only contacts OpenAlex /
   Tavily; it never reads local files other than the paper list and cache.
+- The web service sanitizes upload names and teacher names, enforces an upload
+  size cap, and supports `CHECK_MENTOR_API_TOKEN` for upload, job, review, and
+  regenerate APIs. The review page shows the teacher's original submission, so
+  when the token is enabled it requires `?token=` or a Bearer header. Dashboard
+  and report pages are read-only; put the service behind TLS and proxy-level auth
+  if those artifacts are private.
 - Cross-check before publishing: `git grep -nE "(sk-|AIza)[A-Za-z0-9_-]{16,}"`.
 
 ## License

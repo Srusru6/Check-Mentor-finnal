@@ -54,6 +54,90 @@ def fetch_enabled(offline: bool | None = None) -> bool:
     return _flag("FETCH_PAPER_PDFS", default=True)
 
 
+def _inverted_index_to_text(index: object) -> str:
+    """把 OpenAlex 的 ``abstract_inverted_index`` 还原为正文。"""
+    if not isinstance(index, dict):
+        return ""
+    positioned: list[tuple[int, str]] = []
+    for word, positions in index.items():
+        if not isinstance(positions, list):
+            continue
+        for position in positions:
+            if isinstance(position, int):
+                positioned.append((position, str(word)))
+    positioned.sort(key=lambda item: item[0])
+    return " ".join(word for _, word in positioned).strip()
+
+
+def _strip_jats(text: str) -> str:
+    text = re.sub(r"<[^>]+>", " ", text or "")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def fetch_paper_abstract(
+    *,
+    doi: str = "",
+    arxiv_id: str = "",
+    timeout: float | None = None,
+    offline: bool | None = None,
+) -> str:
+    """获取论文摘要（用于无法下载全文时的原论文信息）。
+
+    OpenAlex 优先，其次 Crossref；arXiv-only 记录查询 arXiv API。
+    任何失败都返回空字符串。
+    """
+    if not fetch_enabled(offline):
+        return ""
+    doi = (doi or "").strip()
+    arxiv_id = (arxiv_id or "").strip().lstrip("arXiv:").strip()
+    try:
+        timeout = float(
+            timeout
+            if timeout is not None
+            else os.getenv("PAPER_FETCH_TIMEOUT", DEFAULT_TIMEOUT)
+        )
+    except (TypeError, ValueError):
+        timeout = DEFAULT_TIMEOUT
+
+    if doi:
+        mailto = os.getenv("OPENALEX_MAILTO", "").strip()
+        url = f"https://api.openalex.org/works/https://doi.org/{quote(doi, safe='')}"
+        if mailto:
+            url += f"?mailto={quote(mailto)}"
+        data = _json_get(url, timeout=timeout)
+        abstract = _inverted_index_to_text((data or {}).get("abstract_inverted_index"))
+        if abstract:
+            return abstract
+
+        crossref = _json_get(
+            f"https://api.crossref.org/works/{quote(doi, safe='')}", timeout=timeout
+        )
+        abstract = _strip_jats(
+            str(((crossref or {}).get("message") or {}).get("abstract") or "")
+        )
+        if abstract:
+            return abstract
+
+    if arxiv_id:
+        try:
+            resp = requests.get(
+                "http://export.arxiv.org/api/query",
+                params={"id_list": arxiv_id},
+                headers=_HEADERS,
+                timeout=timeout,
+            )
+            if resp.status_code == 200:
+                match = re.search(
+                    r"<summary>(.*?)</summary>", resp.text, flags=re.DOTALL
+                )
+                if match:
+                    return re.sub(r"\s+", " ", match.group(1)).strip()
+        except Exception:
+            pass
+
+    return ""
+
+
 def _slug(value: str) -> str:
     """DOI / arXiv ID -> 稳定文件名（与 data 目录中的命名习惯一致）。"""
     safe = re.sub(r"[^0-9a-zA-Z]+", "_", value or "").strip("_")
@@ -222,14 +306,22 @@ def fetch_paper_pdf(
     if not (doi or arxiv_id or url or pdf_url):
         return None
 
-    timeout = float(
-        timeout if timeout is not None else os.getenv("PAPER_FETCH_TIMEOUT", DEFAULT_TIMEOUT)
-    )
-    max_bytes = int(
-        max_bytes
-        if max_bytes is not None
-        else os.getenv("PAPER_FETCH_MAX_BYTES", DEFAULT_MAX_BYTES)
-    )
+    try:
+        timeout = float(
+            timeout
+            if timeout is not None
+            else os.getenv("PAPER_FETCH_TIMEOUT", DEFAULT_TIMEOUT)
+        )
+    except (TypeError, ValueError):
+        timeout = DEFAULT_TIMEOUT
+    try:
+        max_bytes = int(
+            max_bytes
+            if max_bytes is not None
+            else os.getenv("PAPER_FETCH_MAX_BYTES", DEFAULT_MAX_BYTES)
+        )
+    except (TypeError, ValueError):
+        max_bytes = DEFAULT_MAX_BYTES
 
     key = doi or arxiv_id or pdf_url or url
     dest = dest_dir / f"{_slug(key)}.pdf"

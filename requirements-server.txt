@@ -1,0 +1,10 @@
+-r requirements.txt
+
+# Web service
+fastapi>=0.110
+uvicorn[standard]>=0.29
+python-multipart>=0.0.9
+markdown>=3.5
+
+# TestClient (tests only; harmless in production)
+httpx>=0.27

@@ -23,6 +23,7 @@ from . import config
 from .ingestion import (
     IngestionPipeline,
     discover_submission_teacher,
+    extract_submission_snapshot,
     extract_teacher_requirements,
     list_submission_sources,
 )
@@ -123,6 +124,20 @@ def run_pdf_report(
     elif requirements_file.exists():
         requirements_file.unlink()
 
+    # 保存原始提交快照（自述 / 要求 / 论文重要性说明），供审核对比页面使用。
+    # 上传的临时文件在任务结束后会被删除，因此必须在入库阶段固化到 data/ 下。
+    try:
+        snapshot = extract_submission_snapshot(
+            input_path, teacher=teacher, requirements=requirements
+        )
+        snapshot_path = data_root / "submission_snapshot.json"
+        snapshot_path.write_text(
+            json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        print(f"[INFO] 已保存提交快照: {snapshot_path}")
+    except Exception as exc:
+        print(f"[WARN] 提交快照保存失败: {exc}")
+
     if manifest["counts"]["main"] == 0:
         raise ValueError(
             "没有得到任何 main 论文，无法生成画像报告。"
@@ -149,6 +164,17 @@ def run_pdf_report(
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(produced, target)
 
+    # 4) 可视化 Dashboard（静态 HTML，从本地分析结果生成）
+    dashboard_path = None
+    if target.exists():
+        try:
+            from .dashboard import build_dashboard
+
+            dashboard_path = build_dashboard(teacher, workspace_root=root)
+            print(f"[OK] Dashboard 已生成: {dashboard_path}")
+        except Exception as exc:
+            print(f"[WARN] Dashboard 生成失败: {exc}")
+
     summary = {
         "module": "pdf_report",
         "status": "success" if target.exists() else "failed",
@@ -156,6 +182,7 @@ def run_pdf_report(
         "input_path": str(input_path),
         "data_root": str(data_root),
         "report": str(target),
+        "dashboard": str(dashboard_path) if dashboard_path else None,
         "counts": manifest["counts"],
         "papers": manifest["papers"],
         "finished_at": datetime.now(timezone.utc).isoformat(),
@@ -166,6 +193,114 @@ def run_pdf_report(
     run_log.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     summary["run_log"] = str(run_log)
     print(f"\n[OK] 报告已生成: {target}")
+    return summary
+
+
+def _local_counts(data_root: Path) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for role in ("main", "ref1", "cited"):
+        try:
+            counts[role] = len(list((data_root / role).glob("*.md")))
+        except Exception:
+            counts[role] = 0
+    try:
+        manifest = json.loads(
+            (data_root / "ingestion_manifest.json").read_text(encoding="utf-8")
+        )
+        if isinstance(manifest.get("counts"), dict):
+            counts.update(
+                {key: int(value) for key, value in manifest["counts"].items()}
+            )
+    except Exception:
+        pass
+    return counts
+
+
+def regenerate_report(
+    teacher: str,
+    workspace_root: str | Path | None = None,
+    *,
+    test_mode: bool = False,
+    output_language: str = "Chinese",
+    include_web_research: bool | None = None,
+) -> dict[str, Any]:
+    """使用已有的 ``data/<teacher>`` 重新生成报告与 Dashboard。
+
+    与 :func:`run_pdf_report` 不同，这里不重新入库、不需要上传原始文件，
+    适合在 Dashboard 中一键重跑。教师要求仍从
+    ``data/<teacher>/teacher_requirements.md`` 读取并作为最高优先级输入。
+    """
+    _safe_stdio()
+    teacher = (teacher or "").strip()
+    if not teacher:
+        raise ValueError("缺少教师姓名")
+    root = (
+        Path(workspace_root) if workspace_root
+        else Path(__file__).resolve().parent.parent
+    ).expanduser().resolve()
+    data_root = root / "data" / teacher
+    if not data_root.is_dir():
+        raise FileNotFoundError(f"未找到教师分析数据: {data_root}")
+
+    requirements_file = data_root / "teacher_requirements.md"
+    requirements = ""
+    if requirements_file.is_file():
+        requirements = requirements_file.read_text(
+            encoding="utf-8", errors="replace"
+        ).strip()
+
+    print(f"\n{'=' * 70}\n♻️  重新生成报告: {teacher}\n{'=' * 70}")
+    print(f"数据目录: {data_root}")
+    from .workflow_orchestrator import WorkflowOrchestrator
+
+    produced = config.OUTPUT_DIR / f"{teacher}_final_report.md"
+    before_mtime = produced.stat().st_mtime if produced.is_file() else None
+    orchestrator = WorkflowOrchestrator(
+        professor_name=teacher,
+        test_mode=test_mode,
+        data_root=data_root,
+        output_language=output_language,
+        teacher_requirements=requirements or None,
+        include_web_research=include_web_research,
+    )
+    run_result = orchestrator.run() or {}
+    if not produced.is_file():
+        raise RuntimeError("分析流程结束但未生成报告文件")
+    if before_mtime is not None and produced.stat().st_mtime <= before_mtime:
+        raise RuntimeError("报告文件未被更新，请查看运行日志")
+
+    target = root / "output" / f"{teacher}_final_report.md"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if produced.resolve() != target.resolve():
+        shutil.copy2(produced, target)
+
+    dashboard_path = None
+    try:
+        from .dashboard import build_dashboard
+
+        dashboard_path = build_dashboard(teacher, workspace_root=root)
+        print(f"[OK] Dashboard 已生成: {dashboard_path}")
+    except Exception as exc:
+        print(f"[WARN] Dashboard 生成失败: {exc}")
+
+    summary = {
+        "module": "regenerate",
+        "status": "success",
+        "teacher": teacher,
+        "data_root": str(data_root),
+        "report": str(target),
+        "dashboard": str(dashboard_path) if dashboard_path else None,
+        "counts": _local_counts(data_root),
+        "test_mode": bool(test_mode),
+        "output_language": output_language,
+        "finished_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if isinstance(run_result, dict) and run_result.get("web_research"):
+        summary["web_research"] = run_result["web_research"]
+    run_log = root / "output" / f"{teacher}_regenerate_run.json"
+    run_log.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    summary["run_log"] = str(run_log)
+    print(f"[OK] 报告已重新生成: {target}")
     return summary
 
 

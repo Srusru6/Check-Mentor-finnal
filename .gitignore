@@ -40,6 +40,8 @@ execution_logs/
 cache/
 output/
 data/
+runtime/
+workspace/
 Downloads_md/
 chroma_db/
 *.log

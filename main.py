@@ -162,6 +162,7 @@ def cmd_pdf(ns: argparse.Namespace) -> int:
                     "status": report.get("status"),
                     "teacher": report.get("teacher"),
                     "report": report.get("report"),
+                    "dashboard": report.get("dashboard"),
                     "error": report.get("error"),
                 }
                 for report in summary.get("reports", [])
@@ -190,6 +191,7 @@ def cmd_pdf(ns: argparse.Namespace) -> int:
                 "status": summary.get("status"),
                 "teacher": summary.get("teacher"),
                 "report": summary.get("report"),
+                "dashboard": summary.get("dashboard"),
                 "counts": summary.get("counts"),
                 "run_log": summary.get("run_log"),
             }
@@ -226,6 +228,27 @@ def cmd_gui(ns: argparse.Namespace) -> int:
 
     repo = Path(__file__).resolve().parent
     VisualController(Path(ns.workspace_root) if ns.workspace_root else repo).run()
+    return 0
+
+
+def cmd_dashboard(ns: argparse.Namespace) -> int:
+    """从已有分析结果生成静态可视化 Dashboard。"""
+    from core.dashboard import build_dashboard
+
+    repo = Path(__file__).resolve().parent
+    try:
+        path = build_dashboard(
+            teacher=ns.teacher,
+            workspace_root=Path(ns.workspace_root) if ns.workspace_root else repo,
+            output_path=ns.output,
+            open_browser=ns.open_browser,
+        )
+    except Exception as exc:
+        print(f"❌ Dashboard 生成失败: {exc}")
+        return 1
+
+    print(json.dumps({"status": "success", "dashboard": str(path)},
+                     ensure_ascii=False, indent=2))
     return 0
 
 
@@ -276,6 +299,16 @@ def build_parser() -> argparse.ArgumentParser:
     pg = sub.add_parser('gui', help='启动可视化控制台')
     pg.add_argument('--workspace-root', default=None, help='项目根目录（默认当前仓库根目录）')
     pg.set_defaults(func=cmd_gui)
+
+    # dashboard：从已有分析结果生成静态可视化页面
+    pd = sub.add_parser('dashboard', help='从已有分析结果生成可视化 HTML Dashboard')
+    pd.add_argument('--teacher', required=True, help='教师姓名（对应 data/<teacher> 与 log/<teacher>_*）')
+    pd.add_argument('--output', default=None,
+                    help='输出 HTML 路径；默认 output/<teacher>_dashboard.html')
+    pd.add_argument('--workspace-root', default=None, help='项目根目录（默认当前仓库根目录）')
+    pd.add_argument('--open', dest='open_browser', action='store_true',
+                    help='生成后自动在浏览器中打开')
+    pd.set_defaults(func=cmd_dashboard)
 
     return p
 

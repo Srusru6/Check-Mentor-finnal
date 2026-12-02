@@ -16,12 +16,17 @@
    后续新增格式（docx、扫描件清单、机构导出包等）只需实现 ``InputAdapter``
    并调用 ``register_adapter``，无需改动分析层。教师提交包适配器不绑定单一
    schema，会自动识别常见中英文字段名、嵌套结构以及 ``summary.md`` 兜底。
-2. **结构化 PDF 解析**：优先使用 ``pymupdf4llm`` 保留标题层级、表格与阅读顺序，
+2. **原论文优先**：本地 PDF 先转 Markdown；只有 DOI / arXiv ID / 链接的
+   记录会先下载开放获取 PDF（``core/paper_fetch.py``），再走同一套转换，
+   确保单篇分析读取的是论文全文而不是教师备注。无法获取全文时至少补充
+   公开摘要。
+3. **结构化 PDF 解析**：优先使用 ``pymupdf4llm`` 保留标题层级、表格与阅读顺序，
    文本过少时回退 PyMuPDF 原始抽取；配置 ``MINERU_TOKEN`` 时可对扫描件走
    MinerU 批处理。
-3. **自动元数据**：正则提取 DOI / arXiv ID，再用 Crossref / arXiv API 补全
+4. **自动元数据**：正则提取 DOI / arXiv ID，再用 Crossref / arXiv API 补全
    标题、作者与发表时间；全部网络请求失败也能给出可用的本地启发式结果。
-4. **幂等缓存**：按 PDF 内容 SHA-1 缓存转换结果；重复输入秒级返回。
+5. **幂等缓存**：按 PDF 内容 SHA-1 缓存转换结果；重复输入秒级返回。
+   下载的 PDF 单独缓存在 ``cache/ingest/fetched/``。
 """
 from __future__ import annotations
 
@@ -41,6 +46,8 @@ from pathlib import Path
 from typing import Any, Iterable, Protocol
 
 import requests
+
+from .paper_fetch import fetch_paper_abstract, fetch_paper_pdf
 
 ROLES = ("main", "ref1", "cited")
 
@@ -1155,10 +1162,15 @@ def _papers_from_submission(
             "title": title,
             "is_core_journal": bool(pub.get("is_core_journal", True)),
         }
+        if url:
+            hint["url"] = url
         if doi:
             hint["doi"] = doi
         if arxiv_id:
             hint["arxiv_id"] = arxiv_id
+        pdf_value = _as_text(pub.get("pdf"))
+        if pdf_value.lower().startswith(("http://", "https://")):
+            hint["pdf_url"] = pdf_value
         if pub.get("authors"):
             hint["authors"] = pub["authors"]
         if pub.get("publish_date"):
@@ -1391,6 +1403,124 @@ def _requirements_from_text(text: str) -> str:
     # 去掉只有标题、没有实际内容的片段
     lines = [line for line in text.splitlines() if line.strip()]
     return "\n".join(lines).strip()
+
+
+_SNAPSHOT_FILE_SUFFIXES = (".pdf", ".md", ".markdown", ".txt", ".json", ".docx")
+
+
+def _snapshot_files(path: Path, root: Path, limit: int = 300) -> list[str]:
+    """记录提交包内的文件相对路径，不暴露 ZIP 解压后的临时绝对路径。"""
+    if path.is_file() and path.suffix.lower() != ".zip":
+        return [path.name]
+    if (
+        path.is_file()
+        and path.suffix.lower() == ".zip"
+        and (not root.is_dir() or root == path.parent)
+    ):
+        # ZIP 尚未解压时只记录压缩包名；解压后传入临时根目录再展开
+        return [path.name]
+    if not root.is_dir():
+        return []
+    files: list[str] = []
+    for item in sorted(root.rglob("*")):
+        if not item.is_file() or item.suffix.lower() not in _SNAPSHOT_FILE_SUFFIXES:
+            continue
+        try:
+            files.append(str(item.relative_to(root)).replace("\\", "/"))
+        except ValueError:
+            files.append(item.name)
+        if len(files) >= limit:
+            break
+    return files
+
+
+def extract_submission_snapshot(
+    input_path: str | Path,
+    *,
+    teacher: str | None = None,
+    requirements: str | None = None,
+) -> dict[str, Any]:
+    """把教师原始提交中的自述、要求与论文条目保存为可复核快照。
+
+    报告生成后会删除上传的临时文件，而 ``ingestion_manifest.json`` 只保留
+    转换后的论文信息。审核页面需要展示“教师提交了什么”，因此这里在入库时
+    额外记录一份快照，包含教师填写的论文重要性说明、自述与文件清单。
+
+    Args:
+        input_path: 提交包、目录、ZIP 或单个文件。
+        teacher: 已知的教师姓名，作为快照中的兜底值。
+        requirements: 已提取的教师要求；缺省时重新提取。
+
+    Returns:
+        可直接写入 ``data/<teacher>/submission_snapshot.json`` 的字典。
+    """
+    path = Path(input_path).expanduser()
+    snapshot: dict[str, Any] = {
+        "schema_version": 1,
+        "captured_at": datetime.now(timezone.utc).isoformat(),
+        "source": path.name,
+        "teacher": (teacher or "").strip(),
+        "institute": "",
+        "requirements": requirements if requirements is not None else "",
+        "profile": "",
+        "publications": [],
+        "files": _snapshot_files(path, path.parent if path.is_file() else path),
+        "notes": "",
+    }
+    if not path.exists():
+        return snapshot
+
+    roots = _dedupe_submissions(_find_submission_sources(path))
+    if len(roots) > 1:
+        snapshot["notes"] = (
+            f"输入中包含 {len(roots)} 份提交；快照只记录第一份，"
+            "批量模式会为每份提交单独生成快照。"
+        )
+    data: dict[str, Any] | None = None
+    root = path.parent if path.is_file() else path
+    if roots:
+        data, root = _materialize_submission(roots[0])
+        snapshot["source"] = roots[0].name
+    elif path.suffix.lower() in (".json", ".md"):
+        data = _read_submission_json(path)
+    elif path.is_dir():
+        data = _read_submission_json(path)
+
+    if snapshot["requirements"] == "":
+        try:
+            snapshot["requirements"] = extract_teacher_requirements(path)
+        except Exception:
+            snapshot["requirements"] = ""
+
+    if isinstance(data, dict):
+        name, institute = _extract_teacher(data)
+        snapshot["teacher"] = snapshot["teacher"] or name
+        snapshot["institute"] = institute
+        snapshot["profile"] = _submission_profile_text(data, root)
+        snapshot["publications"] = _publications_from_data(data)
+    snapshot["files"] = _snapshot_files(path, root)
+
+    # 单文件 / 无清单场景：至少保留一个可识别的论文条目
+    if not snapshot["publications"] and path.is_file() and path.suffix.lower() == ".pdf":
+        snapshot["publications"] = [
+            {
+                "title": path.stem,
+                "url": "",
+                "doi": "",
+                "arxiv_id": "",
+                "pdf": path.name,
+                "importance": "",
+                "notes": "",
+                "authors": [],
+                "venue": "",
+                "publish_date": "",
+                "role": "main",
+                "is_core_journal": False,
+            }
+        ]
+    if not snapshot["teacher"]:
+        snapshot["teacher"] = (teacher or path.stem or "").strip()
+    return snapshot
 
 
 def list_submission_sources(input_path: str | Path) -> list[Path]:
@@ -1827,6 +1957,57 @@ class IngestionPipeline:
             Path(data_root) if data_root else self.workspace_root / "data" / teacher
         ).resolve()
 
+    # -- 论文获取 ---------------------------------------------------------
+    def _ensure_local_pdf(self, source: SourcePaper) -> SourcePaper:
+        """没有本地 PDF 时，按 DOI / arXiv / 链接下载开放获取全文。
+
+        成功后将 ``source.path`` 指向下载的 PDF 并清空 ``inline_text``，
+        后续仍走同一套 PDF -> Markdown 解析；失败时保留提交说明作为回退。
+        """
+        if source.path is not None and source.path.exists():
+            return source
+
+        hint = source.metadata_hint or {}
+        inline = source.inline_text or ""
+        doi = str(hint.get("doi") or "").strip() or extract_doi(inline)
+        arxiv_id = str(hint.get("arxiv_id") or "").strip() or extract_arxiv_id(inline)
+        url = str(hint.get("url") or "").strip()
+        pdf_url = str(hint.get("pdf_url") or "").strip()
+        if not (doi or arxiv_id or url or pdf_url):
+            return source
+
+        label = doi or arxiv_id or hint.get("title") or source.label()
+        print(f"  -> 尝试获取论文全文: {label}")
+        pdf = fetch_paper_pdf(
+            doi=doi,
+            arxiv_id=arxiv_id,
+            url=url,
+            pdf_url=pdf_url,
+            dest_dir=self.cache_dir / "fetched",
+        )
+        if pdf is None:
+            # 无开放获取全文时，至少补充公开摘要，保证分析包含原论文内容
+            abstract = fetch_paper_abstract(doi=doi, arxiv_id=arxiv_id)
+            if abstract and abstract not in source.inline_text:
+                base = source.inline_text or f"# {hint.get('title') or label}"
+                source.inline_text = (
+                    f"{base}\n\n## Abstract (public metadata)\n{abstract}"
+                )
+                hint["abstract_source"] = "openalex/crossref"
+            return source
+
+        # 原先只有提交说明时，它同时充当正文；下载成功后应作为前缀保留
+        if not source.prefix_text and source.inline_text:
+            source.prefix_text = source.inline_text
+        source.path = pdf
+        source.inline_text = None
+        hint["fetched_pdf"] = str(pdf)
+        if doi and not hint.get("doi"):
+            hint["doi"] = doi
+        if arxiv_id and not hint.get("arxiv_id"):
+            hint["arxiv_id"] = arxiv_id
+        return source
+
     # -- 单篇解析 ---------------------------------------------------------
     def _load_markdown(self, source: SourcePaper) -> tuple[str, str, str]:
         """返回 (markdown, converter, content_hash)。"""
@@ -1982,6 +2163,12 @@ class IngestionPipeline:
         # 内容去重（相同 PDF 只保留一份，main 优先）
         role_priority = {"main": 0, "ref1": 1, "cited": 2}
         sources.sort(key=lambda s: role_priority.get(s.role, 9))
+
+        # 只有提交说明 / DOI 的来源先尝试下载原论文 PDF（并发，受超时保护）
+        missing = [s for s in sources if s.path is None]
+        if missing:
+            with ThreadPoolExecutor(max_workers=min(4, len(missing))) as pool:
+                list(pool.map(self._ensure_local_pdf, missing))
 
         prepared: list[tuple[SourcePaper, str, str, str]] = []  # source, text, converter, hash
         seen_hashes: set[str] = set()
