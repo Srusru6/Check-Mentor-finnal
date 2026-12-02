@@ -18,19 +18,29 @@ in your target language.
   MinerU OCR for scanned PDFs.
 - **Automatic metadata enrichment** — DOI / arXiv ID detection, Crossref and arXiv
   lookups, offline mode available.
+- **Public web research** — the front model generates search queries; OpenAlex
+  (plus optional Tavily) supplies citation, venue, and author-profile evidence for
+  a linked “Public Web Information” chapter.
 - **Cost-aware two-tier LLMs** — a cheaper/faster *front* model handles per-paper
   analysis, clustering, and scoring; a stronger *final* model handles synthesis,
   the report body, and translation.
 - **Three analysis workflows** — professor contributions, field hot topics, and
   undergraduate project ideas.
 - **Extensible input adapter registry** — add a new format by implementing one class.
+- **Schema-agnostic teacher submissions** — accepts `submission.json` or any
+  teacher/publication JSON with common field aliases, nested sections, or a plain
+  `summary.md`; PDFs are matched by DOI, arXiv ID, or title (including CJK).
+- **Batch mode** — `--all` processes every teacher submission under `raw_data/`
+  in one run.
+- **Official report mode** — teacher-provided requirements rank above paper
+  analysis in every prompt; formal public-facing style, no web-research chapter.
 - **Content-addressed caching** — PDF conversion results are cached by SHA-1 and
   reused across runs.
 
 ## How It Works
 
 ```
- PDF file / directory / ZIP / manifest JSON
+ PDF / directory / ZIP / manifest JSON / raw_data submission
                      │
                      ▼
         core/ingestion.py  ·  input adapters
@@ -46,6 +56,9 @@ in your target language.
         │ Workflow 2 — field hot topics            │  front model
         │ Workflow 3 — undergraduate project ideas │
         └──────────────────────────────────────────┘
+                     │
+                     ▼  front model queries -> OpenAlex (+ optional Tavily)
+        public web evidence (citations, venues, author profile)
                      │
                      ▼  final model (synthesis + translation)
         output/<teacher>_final_report.md
@@ -108,8 +121,16 @@ that gateway's model identifiers.
 | `LLM_TEMPERATURE` | No | `0.3` | Sampling temperature |
 | `GEMINI_API_KEY` | No | — | Optional synthesis-first model |
 | `DASHSCOPE_API_KEY` | No | — | Optional fallback when `LLM_FALLBACK_MODEL` is empty |
+| `REPORT_OFFICIAL` | No | `1` | Official public-report style; suppresses the web-research chapter |
+| `WEB_RESEARCH` | No | `1` | Set `0` to disable public web research |
+| `WEB_RESEARCH_MAX_PAPERS` | No | `8` | Papers looked up in OpenAlex |
+| `WEB_RESEARCH_MAX_QUERIES` | No | `6` | Model-generated search queries |
+| `WEB_RESEARCH_TIMEOUT` | No | `12` | Per-request timeout (seconds) |
+| `OPENALEX_MAILTO` | No | — | Optional OpenAlex polite-pool email |
+| `OPENALEX_API_KEY` | No | — | Optional OpenAlex API key (higher quota) |
+| `TAVILY_API_KEY` | No | — | Optional general web search provider |
 | `MINERU_TOKEN` | No | — | OCR for scanned PDFs |
-| `CHECK_MENTOR_OFFLINE` | No | — | `1` disables Crossref / arXiv lookups |
+| `CHECK_MENTOR_OFFLINE` | No | — | `1` disables Crossref / arXiv / OpenAlex / Tavily |
 
 `.env` is git-ignored. Never commit real credentials.
 
@@ -130,6 +151,9 @@ python main.py pdf --input "papers/zhang_san" --teacher "Zhang San" --force
 
 # Scanned PDFs: configure MINERU_TOKEN, then
 python main.py pdf --input "papers/scans" --teacher "Zhang San" --use-mineru auto
+
+# Batch: every teacher submission under raw_data/
+python main.py pdf --input "raw_data" --all
 ```
 
 ### Output
@@ -138,6 +162,7 @@ python main.py pdf --input "papers/scans" --teacher "Zhang San" --use-mineru aut
 |---|---|
 | `output/<teacher>_final_report.md` | Final report |
 | `output/<teacher>_report_run.json` | Run summary (counts, input, timestamps) |
+| `output/pdf_report_batch.json` | Batch summary (`--all`) |
 | `data/<teacher>/main/` | Core publications (Markdown) |
 | `data/<teacher>/ref1/` | Related reference papers |
 | `data/<teacher>/cited/` | Candidate papers for project ideas |
@@ -156,7 +181,7 @@ Existing manually curated Markdown files are preserved unless `--force` is used.
 | Directory of `.md` / `.txt` | Used directly as paper text, no PDF parsing |
 | `.zip` | Extracted to a temporary directory, then handled as a directory |
 | `.json` manifest | See the three accepted shapes below |
-| `raw_data/` submission | `.zip` or directory containing `submission.json` (see below) |
+| `raw_data/` submission | `.zip` or directory containing `submission.json`, another teacher/publication JSON, or `summary.md` (see below) |
 
 Manifest shapes:
 
@@ -180,25 +205,83 @@ Submissions dropped into `raw_data/` use the following structure:
 raw_data/
 └── submission-CM-20261201-F5E06622.zip
     └── CM-20261201-F5E06622/
-        ├── submission.json   # teacher info, publications, research description
+        ├── submission.json   # or info.json / data.json / any teacher JSON
         ├── papers/           # optional PDFs, matched to publications
-        └── summary.md
+        └── summary.md        # can replace the JSON (name, institute, papers)
 ```
 
 ```bash
 # A single submission ZIP
 python main.py pdf --input "raw_data/submission-CM-20261201-F5E06622.zip"
 
-# The raw_data folder itself (works when it contains exactly one submission)
+# The raw_data folder itself (one submission, or select one explicitly)
 python main.py pdf --input "raw_data"
+
+# Every teacher submission under raw_data/
+python main.py pdf --input "raw_data" --all
 ```
 
-The teacher name is read from `submission.json` automatically. For publications
-without a PDF, the title, source URL, and the teacher's importance statement are
-used as the paper content; DOI / arXiv IDs are extracted from the URLs. If
-`papers/` contains PDFs, they are matched to publications by DOI, arXiv ID, or
-title. Passing a folder with multiple submissions requires selecting one
-explicitly.
+The adapter does not depend on a fixed schema. It scans the bundle for a
+recognizable teacher/publication JSON or `summary.md` and normalizes common
+aliases:
+
+| Data | Recognized examples |
+|---|---|
+| Teacher | `teacher`, `basicInfo`, `applicant`, `profile`; `name` / `teacherName` / `fullName`; `institute` / `affiliation` / `organization` |
+| Publications | `publications`, `papers`, `works`, `achievements`, `representativeWorks`, or nested `sections[].items` |
+| Paper fields | `title` / `paperTitle` / `articleTitle`; `url` / `link` / `href`; `doi`; `arxiv`; `importance` / `contribution`; `journal` / `venue`; `year` / `publishDate`; `authors`; `pdf` |
+| `summary.md` | `- 姓名：`, `- 单位：`, `### 1. Title`, `- 链接：`, `- 重要性说明：` |
+
+For publications without a PDF, the title, source URL, and the teacher's
+importance statement are used as the paper content; DOI / arXiv IDs are extracted
+from the URLs or dedicated fields. Any PDF inside the bundle is matched by DOI,
+arXiv ID, or title — including Chinese titles and filenames. Unreferenced PDFs
+are still included as main publications, and a bundle with only a research
+description produces a minimal profile-based report instead of failing.
+
+With `--all`, each submission is processed independently (teacher name inferred
+per bundle), failures do not stop the remaining teachers, and a summary is
+written to `output/pdf_report_batch.json`. Without `--all`, a folder containing
+multiple submissions raises an error asking you to select one.
+
+### Official Report Mode
+
+`REPORT_OFFICIAL` is enabled by default. It produces a formal, public-facing
+report with a strict information hierarchy:
+
+1. **Teacher requirements (highest priority).** Text the teacher supplied in the
+   submission bundle (research directions, expectations, messages) is extracted
+   into `data/<teacher>/teacher_requirements.md` and injected into every analysis,
+   synthesis, and translation prompt. It must be reflected and never contradicted.
+2. **Teacher's paper information (second priority).** All paper-level analysis
+   remains the factual basis; the model is instructed not to invent facts.
+
+Official mode also uses a formal title, suppresses the public web-research
+chapter, removes machine-process language and uncertainty disclaimers, and
+aligns the undergraduate-project section with the teacher's stated directions.
+Set `REPORT_OFFICIAL=0` to restore the web-enabled style; the per-run
+`--include-web-research` / `--no-include-web-research` flag overrides it.
+
+### Public Web Research
+
+When `WEB_RESEARCH` is enabled and the report is not in official mode, the front
+model reads the paper titles and proposes a few search queries. The pipeline then:
+
+1. looks up each paper's DOI/title in [OpenAlex](https://openalex.org) for
+   citation count, venue, year, authors, and abstract;
+2. disambiguates the professor's author profile through DOI co-authorship first,
+   then an exact-name author search;
+3. optionally queries [Tavily](https://tavily.com) when `TAVILY_API_KEY` is set;
+4. asks the final model to write a linked `## 四、公开网络信息补充` chapter using
+   only the collected evidence, with every source also listed in the appendix.
+
+The step is best-effort: timeouts or missing records are skipped and never block
+the main report. Responses are cached for seven days under `cache/web_research/`.
+Teacher names and paper titles are sent to OpenAlex (and to Tavily only when a
+key is configured); no other personal data leaves the machine. Set
+`WEB_RESEARCH=0` or `CHECK_MENTOR_OFFLINE=1` to disable all external research.
+Automatically matched profiles can be wrong for common names — the chapter is
+labeled as machine-collected and should be verified before publication.
 
 ### Adding a New Input Format
 
@@ -304,14 +387,17 @@ Runtime and user-data directories (`data/`, `state/`, `logs/`, `output/`,
 python -m pytest -q
 ```
 
-The suite covers input adapters, identifier extraction, deduplication, metadata
-handling, smart truncation, and the end-to-end PDF → report wiring with a mocked
-orchestrator. No API calls are made.
+The suite covers input adapters, alternate submission schemas and `summary.md`
+fallback, identifier extraction, deduplication, metadata handling, public web
+research (with fake HTTP), smart truncation, batch runs, and the end-to-end
+PDF → report wiring with a mocked orchestrator. No API calls are made.
 
 ## Security
 
 - Credentials are read from `.env` only; no keys are hardcoded in the source.
 - `.env`, user data, and generated reports are git-ignored.
+- Public web research is opt-out (`WEB_RESEARCH=0`) and only contacts OpenAlex /
+  Tavily; it never reads local files other than the paper list and cache.
 - Cross-check before publishing: `git grep -nE "(sk-|AIza)[A-Za-z0-9_-]{16,}"`.
 
 ## License

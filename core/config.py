@@ -33,6 +33,23 @@ LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.3"))
 LLM_FALLBACK_MODEL = os.getenv("LLM_FALLBACK_MODEL", "")
 DASHSCOPE_API_KEY = os.getenv("DASHSCOPE_API_KEY")
 
+# 报告风格：官方版默认不展示自动检索的不确定信息，仅使用教师要求 + 论文证据
+REPORT_OFFICIAL = os.getenv("REPORT_OFFICIAL", "1").lower() not in ("0", "false", "no", "off")
+
+# 公开网络信息检索（OpenAlex；可选 Tavily 通用搜索）
+CHECK_MENTOR_OFFLINE = os.getenv("CHECK_MENTOR_OFFLINE", "").lower() in ("1", "true", "yes", "on")
+WEB_RESEARCH_ENABLED = (
+    os.getenv("WEB_RESEARCH", "1").lower() not in ("0", "false", "no", "off")
+    and not CHECK_MENTOR_OFFLINE
+)
+WEB_RESEARCH_MAX_PAPERS = int(os.getenv("WEB_RESEARCH_MAX_PAPERS", "8"))
+WEB_RESEARCH_MAX_QUERIES = int(os.getenv("WEB_RESEARCH_MAX_QUERIES", "6"))
+WEB_RESEARCH_TIMEOUT = float(os.getenv("WEB_RESEARCH_TIMEOUT", "12"))
+TAVILY_API_KEY = os.getenv("TAVILY_API_KEY", "")
+# OpenAlex 建议提供联系邮箱 / API Key 以获得更稳定的配额（可选）
+OPENALEX_MAILTO = os.getenv("OPENALEX_MAILTO", "")
+OPENALEX_API_KEY = os.getenv("OPENALEX_API_KEY", "")
+
 # Gemini 配置（备用）
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.0-flash-exp")

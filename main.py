@@ -142,34 +142,65 @@ def cmd_analyze(ns: argparse.Namespace) -> int:
 
 def cmd_pdf(ns: argparse.Namespace) -> int:
     """一键：给定 PDF（文件/目录/ZIP/清单），全自动生成学术画像报告。"""
-    from core.auto_report import run_pdf_report
+    from core.auto_report import run_pdf_report, run_pdf_reports_batch
 
     try:
-        summary = run_pdf_report(
-            input_path=ns.input,
-            teacher=ns.teacher,
-            workspace_root=ns.workspace_root,
-            test_mode=ns.test_mode,
-            use_mineru=ns.use_mineru,
-            force=ns.force,
-            output_language=ns.language,
-        )
+        if ns.all:
+            if ns.teacher:
+                raise ValueError("--all 会为每份提交自动推导教师姓名，不能同时指定 --teacher")
+            summary = run_pdf_reports_batch(
+                input_path=ns.input,
+                workspace_root=ns.workspace_root,
+                test_mode=ns.test_mode,
+                use_mineru=ns.use_mineru,
+                force=ns.force,
+                output_language=ns.language,
+                include_web_research=ns.include_web_research,
+            )
+            reports = [
+                {
+                    "status": report.get("status"),
+                    "teacher": report.get("teacher"),
+                    "report": report.get("report"),
+                    "error": report.get("error"),
+                }
+                for report in summary.get("reports", [])
+            ]
+            printable = {
+                "status": summary.get("status"),
+                "total": summary.get("total"),
+                "succeeded": summary.get("succeeded"),
+                "failed": summary.get("failed"),
+                "reports": reports,
+                "run_log": summary.get("run_log"),
+            }
+        else:
+            summary = run_pdf_report(
+                input_path=ns.input,
+                teacher=ns.teacher,
+                workspace_root=ns.workspace_root,
+                test_mode=ns.test_mode,
+                use_mineru=ns.use_mineru,
+                force=ns.force,
+                output_language=ns.language,
+                include_web_research=ns.include_web_research,
+            )
+            # 只输出关键字段，避免把完整论文列表刷屏
+            printable = {
+                "status": summary.get("status"),
+                "teacher": summary.get("teacher"),
+                "report": summary.get("report"),
+                "counts": summary.get("counts"),
+                "run_log": summary.get("run_log"),
+            }
     except Exception as exc:
         print(f"❌ PDF 报告生成失败: {exc}")
         import traceback
         traceback.print_exc()
         return 1
 
-    # 只输出关键字段，避免把完整论文列表刷屏
-    printable = {
-        "status": summary.get("status"),
-        "teacher": summary.get("teacher"),
-        "report": summary.get("report"),
-        "counts": summary.get("counts"),
-        "run_log": summary.get("run_log"),
-    }
     print(json.dumps(printable, ensure_ascii=False, indent=2))
-    return 0 if summary.get("status") == "success" else 1
+    return 0 if printable.get("status") in ("success", "partial") else 1
 
 
 def cmd_run(ns: argparse.Namespace) -> int:
@@ -223,14 +254,21 @@ def build_parser() -> argparse.ArgumentParser:
     pr.set_defaults(func=cmd_run)
 
     # pdf：从 PDF 一键生成报告
-    pp = sub.add_parser('pdf', help='从 PDF（文件/目录/ZIP/清单）全自动生成学术画像报告')
-    pp.add_argument('--input', required=True, help='PDF 文件、包含 PDF 的目录、ZIP 包或清单 JSON')
+    pp = sub.add_parser('pdf', help='从 PDF / 提交包 / 清单全自动生成学术画像报告')
+    pp.add_argument('--input', required=True,
+                    help='PDF 文件、包含 PDF 的目录、ZIP 包、清单 JSON 或 raw_data 教师提交包')
     pp.add_argument('--teacher', default=None, help='报告对象名称；默认从输入路径推导')
+    pp.add_argument('--all', action='store_true',
+                    help='批量模式：处理输入中的每一份教师提交（用于 raw_data/ 多教师场景）')
     pp.add_argument('--test-mode', action='store_true', help='测试模式，仅处理少量论文')
     pp.add_argument('--use-mineru', default='auto', choices=['auto', 'always', 'never'],
                     help='MinerU 回退策略：auto=仅扫描件/低文本量时使用（需 MINERU_TOKEN），always=全部使用，never=不使用')
     pp.add_argument('--force', action='store_true', help='忽略转换缓存，强制重新解析 PDF，并覆盖已有同名 Markdown')
     pp.add_argument('--language', default='Chinese', help='报告正文目标语言（默认 Chinese）')
+    pp.add_argument('--include-web-research', dest='include_web_research',
+                    action=argparse.BooleanOptionalAction, default=None,
+                    help='是否纳入公开网络检索章节；默认跟随 REPORT_OFFICIAL（官方版不纳入）。'
+                         '使用 --no-include-web-research 可强制关闭')
     pp.add_argument('--workspace-root', default=None, help='项目根目录（默认当前仓库根目录）')
     pp.set_defaults(func=cmd_pdf)
 

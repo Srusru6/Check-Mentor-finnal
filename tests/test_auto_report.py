@@ -8,7 +8,8 @@ import core.auto_report as auto_report
 class _FakeOrchestrator:
     calls = []
 
-    def __init__(self, professor_name, test_mode, data_root=None, output_language="Chinese"):
+    def __init__(self, professor_name, test_mode, data_root=None, output_language="Chinese",
+                 teacher_requirements=None, include_web_research=None):
         _FakeOrchestrator.calls.append(
             {
                 "professor_name": professor_name,

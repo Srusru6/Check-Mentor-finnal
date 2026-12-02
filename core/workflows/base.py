@@ -73,7 +73,8 @@ def inject_link_metadata(target: Dict[str, Any], metadata: Optional[Dict[str, An
 class BaseWorkflow:
     """分析工作流基类，持有主模型 / 备用模型 / Gemini 三个 LLM 实例。"""
 
-    def __init__(self, main_llm, fallback_llm=None, gemini_llm=None, final_llm=None):
+    def __init__(self, main_llm, fallback_llm=None, gemini_llm=None, final_llm=None,
+                 requirements: str = ""):
         """
         初始化工作流，接收外部传入的LLM实例。
 
@@ -82,13 +83,31 @@ class BaseWorkflow:
             fallback_llm: 解析或调用失败时的重试模型。
             gemini_llm: 可选的综合优先模型（已配置且可用时使用）。
             final_llm: 最终文章模型（综合总结）；缺省复用 main_llm。
+            requirements: 教师填写的要求 / 研究方向（最高优先级）。
         """
         print(f"  -> {type(self).__name__} initialized.")
         self.llm = main_llm
         self.final_llm = final_llm or main_llm
         self.fallback_llm = fallback_llm
         self.gemini_llm = gemini_llm
+        self.teacher_requirements = (requirements or "").strip()
         self.cache = None
+
+    def requirements_block(self, limit: int = 5000) -> str:
+        """提示词中的最高优先级段落：教师要求 + 论文证据优先级说明。"""
+        if not self.teacher_requirements:
+            return (
+                "**TEACHER REQUIREMENTS (PRIORITY 1 — HIGHEST):** "
+                "教师未额外填写要求；以论文信息为事实依据，不得臆造。\n\n"
+                "**PAPER INFORMATION (PRIORITY 2 — FACTUAL BASIS):** "
+                "下列分析结果必须作为事实依据，不得臆造。\n"
+            )
+        return (
+            "**TEACHER REQUIREMENTS (PRIORITY 1 — HIGHEST; MUST FOLLOW, NEVER CONTRADICT):**\n"
+            f"{self.teacher_requirements[:limit]}\n\n"
+            "**PAPER INFORMATION (PRIORITY 2 — MUST BE USED AS THE FACTUAL BASIS):**\n"
+            "All claims below must be grounded in the provided papers; do not invent facts.\n"
+        )
 
     def _load_paper_content(self, file_path: str) -> str:
         """加载指定路径的 Markdown 文件内容。"""

@@ -5,10 +5,11 @@ from pathlib import Path
 
 import pytest
 
-from core.auto_report import run_pdf_report
+from core.auto_report import run_pdf_report, run_pdf_reports_batch
 from core.ingestion import (
     SubmissionAdapter,
     discover_submission_teacher,
+    extract_teacher_requirements,
     resolve_sources,
 )
 
@@ -159,9 +160,12 @@ def test_adapter_registered_for_submission(tmp_path):
 
 class _FakeOrchestrator:
     calls = []
+    requirements = []
 
-    def __init__(self, professor_name, test_mode, data_root=None, output_language="Chinese"):
+    def __init__(self, professor_name, test_mode, data_root=None, output_language="Chinese",
+                 teacher_requirements=None, include_web_research=None):
         _FakeOrchestrator.calls.append(professor_name)
+        _FakeOrchestrator.requirements.append(teacher_requirements)
         self.professor_name = professor_name
         self.data_root = Path(data_root)
 
@@ -174,6 +178,154 @@ class _FakeOrchestrator:
         (config.OUTPUT_DIR / f"{self.professor_name}_final_report.md").write_text(
             "# fake submission report\n", encoding="utf-8"
         )
+
+
+def test_info_json_with_field_aliases(tmp_path):
+    root = tmp_path / "submission-ALT-001"
+    root.mkdir()
+    data = {
+        "basicInfo": {"name": "孙老师", "affiliation": "材料科学学院"},
+        "papers": [
+            {
+                "paperTitle": "Moire superconductivity in a semiconductor",
+                "link": "https://doi.org/10.5555/moire.2024",
+                "journal": "Nature Physics",
+                "year": 2024,
+                "summary": "A correlated superconducting state in a moire superlattice.",
+            },
+            {
+                "title": "中文论文标题",
+                "doi": "10.5555/chinese.2023",
+                "importance": "该工作建立了新的材料体系。",
+            },
+        ],
+    }
+    (root / "info.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    assert discover_submission_teacher(root) == "孙老师"
+    sources = resolve_sources(root)
+
+    assert len(sources) == 2
+    assert sources[0].metadata_hint["doi"] == "10.5555/moire.2024"
+    assert sources[1].metadata_hint["doi"] == "10.5555/chinese.2023"
+    assert "Nature Physics" in sources[0].inline_text
+    assert "2024" in sources[0].inline_text
+    assert "新的材料体系" in sources[1].inline_text
+
+
+def test_nested_section_items_are_publications(tmp_path):
+    root = tmp_path / "nested"
+    root.mkdir()
+    data = {
+        "teacherName": "周老师",
+        "sections": [
+            {
+                "title": "代表性成果",
+                "items": [
+                    {
+                        "articleTitle": "Topological corner states",
+                        "sourceUrl": "https://arxiv.org/abs/2503.00003",
+                        "contribution": "First experimental observation.",
+                    }
+                ],
+            }
+        ],
+    }
+    (root / "data.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    sources = resolve_sources(root)
+
+    assert len(sources) == 1
+    assert sources[0].metadata_hint["arxiv_id"] == "2503.00003"
+    assert "First experimental observation" in sources[0].inline_text
+    assert "周老师" in sources[0].inline_text
+
+
+def test_summary_markdown_and_cjk_pdf_matching(tmp_path):
+    root = tmp_path / "summary-only"
+    (root / "papers").mkdir(parents=True)
+    summary = """# 导师资料提交 CM-SUMMARY-001
+
+- 姓名：吴老师
+- 单位：物理系
+
+## 本次提交说明
+
+课题组研究低维量子材料。
+
+## 重要论文
+
+### 1. 二维超导研究
+
+- 链接：https://doi.org/10.7777/cjk.2025
+- 重要性说明：首次在二维体系中观察到超导现象。
+"""
+    (root / "summary.md").write_text(summary, encoding="utf-8")
+    (root / "papers" / "二维超导研究.pdf").write_bytes(b"%PDF-1.4 fake")
+
+    assert discover_submission_teacher(root) == "吴老师"
+    sources = resolve_sources(root)
+
+    assert len(sources) == 1
+    assert sources[0].path is not None
+    assert sources[0].path.name == "二维超导研究.pdf"
+    assert sources[0].metadata_hint["doi"] == "10.7777/cjk.2025"
+    assert "首次在二维体系中观察到超导现象" in sources[0].prefix_text
+
+
+def test_manifest_teacher_field_is_detected(tmp_path):
+    (tmp_path / "a.pdf").write_bytes(b"%PDF-1.4 fake")
+    manifest = tmp_path / "input.json"
+    manifest.write_text(
+        json.dumps(
+            {"teacher": "张三", "papers": [{"path": "a.pdf", "role": "main"}]},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    assert discover_submission_teacher(manifest) == "张三"
+    sources = resolve_sources(manifest)
+    assert len(sources) == 1
+    assert sources[0].path == (tmp_path / "a.pdf").resolve()
+
+
+def test_top_level_publication_list_json(tmp_path):
+    manifest = tmp_path / "papers.json"
+    manifest.write_text(
+        json.dumps(
+            [
+                {
+                    "title": "List Paper",
+                    "url": "https://arxiv.org/abs/2502.00002",
+                    "importance": "This is a list-style submission.",
+                }
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    sources = resolve_sources(manifest)
+
+    assert len(sources) == 1
+    assert sources[0].metadata_hint["arxiv_id"] == "2502.00002"
+
+
+def test_summary_only_profile_becomes_inline_source(tmp_path):
+    root = tmp_path / "profile-only"
+    root.mkdir()
+    (root / "summary.md").write_text(
+        "# 教师资料\n\n- 姓名：郑老师\n- 单位：化学系\n\n研究方向为催化化学。\n",
+        encoding="utf-8",
+    )
+
+    assert discover_submission_teacher(root) == "郑老师"
+    sources = resolve_sources(root)
+
+    assert len(sources) == 1
+    assert sources[0].path is None
+    assert "research profile" in sources[0].inline_text
 
 
 def test_auto_report_derives_teacher_from_submission(tmp_path, monkeypatch):
@@ -193,6 +345,7 @@ def test_auto_report_derives_teacher_from_submission(tmp_path, monkeypatch):
         "core.workflow_orchestrator.WorkflowOrchestrator", _FakeOrchestrator
     )
     _FakeOrchestrator.calls.clear()
+    _FakeOrchestrator.requirements.clear()
 
     summary = run_pdf_report(
         input_path=archive,
@@ -203,4 +356,70 @@ def test_auto_report_derives_teacher_from_submission(tmp_path, monkeypatch):
     assert summary["status"] == "success"
     assert summary["teacher"] == "钱老师"
     assert _FakeOrchestrator.calls[-1] == "钱老师"
+    # 提交包中的教师要求会以最高优先级传给编排器
+    assert PROFILE in _FakeOrchestrator.requirements[-1]
     assert (tmp_path / "output" / "钱老师_final_report.md").exists()
+    requirements_file = tmp_path / "data" / "钱老师" / "teacher_requirements.md"
+    assert requirements_file.exists()
+    assert PROFILE in requirements_file.read_text(encoding="utf-8")
+
+
+def test_batch_processes_every_submission(tmp_path, monkeypatch):
+    _write_zip(
+        tmp_path,
+        "CM-BATCH-001",
+        "教师甲",
+        [_publication("Batch Paper A", "https://doi.org/10.1234/batch-a", "A")],
+    )
+    _write_zip(
+        tmp_path,
+        "CM-BATCH-002",
+        "教师乙",
+        [_publication("Batch Paper B", "https://doi.org/10.1234/batch-b", "B")],
+    )
+
+    from core import config
+
+    monkeypatch.setattr(config, "OUTPUT_DIR", tmp_path / "output")
+    monkeypatch.setattr(
+        "core.workflow_orchestrator.WorkflowOrchestrator", _FakeOrchestrator
+    )
+
+    summary = run_pdf_reports_batch(input_path=tmp_path, workspace_root=tmp_path)
+
+    assert summary["status"] == "success"
+    assert summary["total"] == 2
+    assert summary["succeeded"] == 2
+    assert summary["failed"] == 0
+    assert {report["teacher"] for report in summary["reports"]} == {"教师甲", "教师乙"}
+    assert (tmp_path / "output" / "pdf_report_batch.json").exists()
+
+
+def test_teacher_requirements_exclude_publications(tmp_path):
+    pubs = [
+        _publication(
+            "A Paper Title That Must Not Become A Requirement",
+            "https://doi.org/10.1234/req",
+            "Publication importance note.",
+        )
+    ]
+    archive = _write_zip(tmp_path, "CM-REQ-001", "李老师", pubs)
+
+    requirements = extract_teacher_requirements(archive)
+
+    assert PROFILE in requirements
+    assert "A Paper Title That Must Not Become A Requirement" not in requirements
+
+
+def test_requirements_block_marks_priority_order():
+    from core.workflows.base import BaseWorkflow
+
+    workflow = BaseWorkflow(None, requirements="方向一：拓扑量子物态")
+    block = workflow.requirements_block()
+
+    assert "PRIORITY 1" in block
+    assert "方向一：拓扑量子物态" in block
+    assert "PRIORITY 2" in block
+
+    empty_block = BaseWorkflow(None).requirements_block()
+    assert "PRIORITY 2" in empty_block

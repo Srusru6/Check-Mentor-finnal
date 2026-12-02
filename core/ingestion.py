@@ -12,9 +12,10 @@
 设计要点
 --------
 1. **适配器注册表**：``resolve_sources`` 按优先级尝试已注册的 ``InputAdapter``。
-   目前内置 PDF 文件 / PDF 目录 / ZIP / 清单 JSON / Markdown 等适配器；
+   目前内置 PDF 文件 / PDF 目录 / ZIP / 清单 JSON / Markdown / 教师提交包等适配器；
    后续新增格式（docx、扫描件清单、机构导出包等）只需实现 ``InputAdapter``
-   并调用 ``register_adapter``，无需改动分析层。
+   并调用 ``register_adapter``，无需改动分析层。教师提交包适配器不绑定单一
+   schema，会自动识别常见中英文字段名、嵌套结构以及 ``summary.md`` 兜底。
 2. **结构化 PDF 解析**：优先使用 ``pymupdf4llm`` 保留标题层级、表格与阅读顺序，
    文本过少时回退 PyMuPDF 原始抽取；配置 ``MINERU_TOKEN`` 时可对扫描件走
    MinerU 批处理。
@@ -299,76 +300,527 @@ class MarkdownDirectoryAdapter:
 # ---------------------------------------------------------------------------
 
 SUBMISSION_FILENAME = "submission.json"
+SUMMARY_FILENAMES = ("summary.md", "readme.md", "profile.md", "teacher.md", "info.md")
+
+# 不是教师提交清单的运行时 JSON，避免误识别
+_EXCLUDED_JSON_NAMES = {
+    "metadata_items.json",
+    "ingestion_manifest.json",
+    "package.json",
+    "package-lock.json",
+    "tsconfig.json",
+}
+
+_TEACHER_CONTAINER_KEYS = (
+    "teacher", "teacherInfo", "teacher_info", "basicInfo", "basic_info",
+    "profile", "applicant", "user", "author", "pi", "principalInvestigator",
+    "contact", "info",
+)
+_TEACHER_NAME_KEYS = (
+    "name", "teacherName", "teacher_name", "professorName", "professor",
+    "applicantName", "applicant_name", "userName", "user_name", "fullName",
+    "full_name", "chineseName", "chinese_name", "englishName", "english_name",
+    "displayName", "realName", "personName",
+)
+_INSTITUTE_KEYS = (
+    "institute", "institution", "organization", "department", "school",
+    "university", "affiliation", "unit", "company", "workplace", "employer",
+    "instituteName", "institutionName",
+)
+_PUBLICATION_LIST_KEYS = (
+    "publications", "papers", "works", "achievements", "items",
+    "publicationList", "publication_list", "paperList", "paper_list",
+    "representativeWorks", "representative_works", "researchOutputs",
+    "research_outputs", "articles", "outputs", "pubList",
+)
+_TITLE_KEYS = (
+    "title", "paperTitle", "paper_title", "articleTitle", "article_title",
+    "workTitle", "work_title", "name", "paperName", "paper_name",
+    "zhTitle", "zh_title", "enTitle", "en_title",
+)
+_URL_KEYS = (
+    "url", "link", "href", "paperUrl", "paper_url", "sourceUrl", "source_url",
+    "doiUrl", "doi_url", "webUrl", "web_url", "pdfUrl", "pdf_url",
+    "downloadUrl", "download_url", "publisherUrl", "publisher_url",
+)
+_DOI_KEYS = ("doi", "DOI", "digitalObjectIdentifier", "digital_object_identifier")
+_ARXIV_KEYS = ("arxiv", "arxivId", "arxiv_id", "arxivUrl", "arxiv_url", "arxivID")
+_IMPORTANCE_KEYS = (
+    "importance", "significance", "contribution", "reason", "impact",
+    "highlight", "selfEvaluation", "self_evaluation", "importanceStatement",
+    "importance_statement", "whyImportant",
+)
+_NOTES_KEYS = (
+    "notes", "note", "remark", "remarks", "comment", "comments",
+    "description", "summary", "abstract", "abstractText", "abstract_text",
+    "annotation", "additionalInfo", "additional_info", "details",
+)
+_AUTHOR_KEYS = ("authors", "author", "authorList", "author_list", "coauthors", "coAuthors")
+_VENUE_KEYS = (
+    "venue", "journal", "journalName", "journal_name", "conference",
+    "conferenceName", "publication", "publisher", "source", "journalTitle",
+)
+_DATE_KEYS = (
+    "publishDate", "publish_date", "publicationDate", "publication_date",
+    "date", "issued", "published", "year", "publishYear", "publish_year",
+)
+_PDF_KEYS = (
+    "pdf", "pdfPath", "pdf_path", "pdfFile", "pdf_file", "fileName",
+    "file_name", "file", "attachment", "localPdf", "local_pdf",
+)
+_ROLE_KEYS = ("role", "type", "category", "paperType", "paper_type", "kind")
+_PROFILE_KEYS = (
+    "fullDocument", "full_document", "fullText", "full_text", "document",
+    "markdown", "content", "text", "resume", "cv", "profileText",
+    "profile_text", "selfIntroduction", "self_introduction", "bio",
+    "introduction", "summary", "researchSummary", "research_summary",
+)
+_SECTION_LIST_KEYS = (
+    "sections", "profileSections", "profile_sections", "contentSections",
+    "content_sections", "parts", "researchAreas", "research_areas",
+    "directions", "researchDirections", "research_directions",
+)
+
+
+def _ci_get(mapping: Any, keys: Iterable[str]) -> Any:
+    """大小写不敏感地取字段。"""
+    if not isinstance(mapping, dict):
+        return None
+    lowered = {str(key).lower(): value for key, value in mapping.items()}
+    for key in keys:
+        if key.lower() in lowered:
+            return lowered[key.lower()]
+    return None
+
+
+def _as_text(value: Any) -> str:
+    """把任意字段值压成一行文本。"""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, (list, tuple)):
+        parts = [_as_text(item) for item in value]
+        return ", ".join(part for part in parts if part).strip()
+    if isinstance(value, dict):
+        for key in ("name", "title", "value", "text", "content", "label"):
+            text = _as_text(_ci_get(value, (key,)))
+            if text:
+                return text
+        for item in value.values():
+            text = _as_text(item)
+            if text:
+                return text
+    return ""
+
+
+def _as_list(value: Any) -> list[Any]:
+    """把列表 / 单值 / 以 id 为键的字典统一为列表。"""
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return value
+    if isinstance(value, tuple):
+        return list(value)
+    if isinstance(value, dict):
+        if _ci_get(value, _TITLE_KEYS) or _ci_get(value, _URL_KEYS):
+            return [value]
+        values = [item for item in value.values() if isinstance(item, (dict, str))]
+        return values
+    if isinstance(value, str):
+        return [value] if value.strip() else []
+    return []
+
+
+def _split_authors(value: Any) -> list[str]:
+    if isinstance(value, (list, tuple)):
+        return [str(item).strip() for item in value if str(item).strip()]
+    text = _as_text(value)
+    if not text:
+        return []
+    return [part.strip() for part in re.split(r"[;,、，]\s*", text) if part.strip()]
+
+
+def _extract_teacher(data: dict[str, Any]) -> tuple[str, str]:
+    """从任意层级的教师字段中提取姓名与单位。"""
+    name = ""
+    institute = ""
+    for container_key in _TEACHER_CONTAINER_KEYS:
+        container = _ci_get(data, (container_key,))
+        if isinstance(container, dict):
+            name = name or _as_text(_ci_get(container, _TEACHER_NAME_KEYS))
+            institute = institute or _as_text(_ci_get(container, _INSTITUTE_KEYS))
+        elif (
+            isinstance(container, str)
+            and container.strip()
+            and container_key.lower()
+            in ("teacher", "professor", "applicant", "author", "pi", "principalinvestigator")
+        ):
+            # {"teacher": "张三"} 这类简写
+            name = name or container.strip()
+    if not name:
+        name = _as_text(_ci_get(data, _TEACHER_NAME_KEYS))
+    if not institute:
+        institute = _as_text(_ci_get(data, _INSTITUTE_KEYS))
+    return name, institute
+
+
+def _publication_entries(data: Any) -> list[Any]:
+    """收集顶层 / sections 内的所有论文条目。"""
+    if isinstance(data, list):
+        return list(data)
+    if not isinstance(data, dict):
+        return []
+
+    entries: list[Any] = []
+    direct = _ci_get(data, _PUBLICATION_LIST_KEYS)
+    if direct is not None:
+        entries.extend(_as_list(direct))
+
+    for section in _as_list(_ci_get(data, _SECTION_LIST_KEYS)):
+        if not isinstance(section, dict):
+            continue
+        for key in _PUBLICATION_LIST_KEYS:
+            value = _ci_get(section, (key,))
+            if value is not None:
+                entries.extend(_as_list(value))
+    return entries
+
+
+def _looks_like_submission(data: Any) -> bool:
+    if isinstance(data, list):
+        return any(isinstance(item, str) for item in data) or any(
+            isinstance(item, dict)
+            and bool(_ci_get(item, _TITLE_KEYS + _URL_KEYS + _DOI_KEYS))
+            for item in data
+        )
+    if not isinstance(data, dict):
+        return False
+
+    teacher_container = any(
+        isinstance(container, dict)
+        and bool(_ci_get(container, _TEACHER_NAME_KEYS + _INSTITUTE_KEYS))
+        for container in (
+            _ci_get(data, (key,)) for key in _TEACHER_CONTAINER_KEYS
+        )
+    )
+    # 只有明确的自述结构才算提交；普通论文摘要不算
+    strong_profile_keys = (
+        "sections", "profileSections", "profile_sections", "contentSections",
+        "content_sections", "fullDocument", "full_document", "profileText",
+        "profile_text", "selfIntroduction", "self_introduction", "resume", "cv",
+    )
+    has_profile = bool(_ci_get(data, strong_profile_keys))
+    entries = _publication_entries(data)
+    if entries:
+        def _manifest_like(item: Any) -> bool:
+            if not isinstance(item, dict):
+                return False
+            return bool(
+                _ci_get(item, ("path", "filePath", "file_path", "relativePath", "relative_path"))
+            )
+
+        submission_marker = bool(
+            _ci_get(data, ("receiptId", "receipt_id", "submissionId", "submission_id"))
+        ) or has_profile
+        if all(_manifest_like(item) for item in entries) and not submission_marker:
+            # path/role 清单交给 ManifestAdapter 处理
+            return False
+
+        publication_fields = (
+            _TITLE_KEYS + _URL_KEYS + _DOI_KEYS + _ARXIV_KEYS
+            + _IMPORTANCE_KEYS + _NOTES_KEYS + _VENUE_KEYS + _AUTHOR_KEYS
+        )
+        has_publication_content = any(
+            isinstance(item, str)
+            or (
+                isinstance(item, dict)
+                and bool(_ci_get(item, publication_fields))
+            )
+            for item in entries
+        )
+        if has_publication_content or teacher_container or has_profile:
+            return True
+        return False
+
+    if has_profile or teacher_container:
+        return True
+    explicit = _ci_get(data, ("teacherName", "teacher_name", "professorName", "professor"))
+    return bool(_as_text(explicit))
+
+
+def _summary_candidates(root: Path) -> list[Path]:
+    """只认 summary.md / readme.md 等明确的提交说明，避免把论文 Markdown 误判为清单。"""
+    if not root.is_dir():
+        return []
+    return [root / name for name in SUMMARY_FILENAMES if (root / name).is_file()]
+
+
+def _parse_summary_markdown(text: str) -> dict[str, Any]:
+    """解析 ``summary.md`` 这类人类可读提交说明（姓名/单位/重要论文）。"""
+    teacher_name = ""
+    institute = ""
+    name_match = re.search(
+        r"(?:^|\n)\s*[-*]?\s*(?:姓名|教师姓名|老师姓名|姓名/Name|Name)\s*[:：]\s*(.+)",
+        text,
+        re.IGNORECASE,
+    )
+    if name_match:
+        teacher_name = name_match.group(1).strip().splitlines()[0].strip()
+    inst_match = re.search(
+        r"(?:^|\n)\s*[-*]?\s*(?:单位|机构|院系|学校|Institution|Affiliation)\s*[:：]\s*(.+)",
+        text,
+        re.IGNORECASE,
+    )
+    if inst_match:
+        institute = inst_match.group(1).strip().splitlines()[0].strip()
+
+    publications: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    skip_words = re.compile(r"(提交说明|重要论文|代表论文|论文列表|导师资料|基本信息|联系方式)")
+    for raw_line in text.splitlines():
+        heading = re.match(r"^\s*#{2,4}\s*(?:\d+[.、)]\s*)?(.+?)\s*$", raw_line)
+        if heading:
+            title = heading.group(1).strip()
+            if skip_words.search(title):
+                current = None
+                continue
+            current = {"title": title}
+            publications.append(current)
+            continue
+        if not current:
+            continue
+        link = re.search(
+            r"(?:链接|网址|URL|Link|DOI)\s*[:：]\s*(\S+)", raw_line, re.IGNORECASE
+        )
+        if link:
+            current["url"] = link.group(1).strip().strip("<>")
+        importance = re.search(
+            r"(?:重要性说明|重要性|说明|Importance)\s*[:：]\s*(.+)",
+            raw_line,
+            re.IGNORECASE,
+        )
+        if importance:
+            current["importance"] = importance.group(1).strip()
+        notes = re.search(r"(?:备注|其他说明|Notes?)\s*[:：]\s*(.+)", raw_line, re.IGNORECASE)
+        if notes:
+            current["notes"] = notes.group(1).strip()
+
+    publications = [
+        pub for pub in publications
+        if pub.get("title") and (pub.get("url") or pub.get("importance") or pub.get("notes"))
+    ]
+    return {
+        "teacher": {"name": teacher_name, "institute": institute},
+        "publications": publications,
+        "fullDocument": text,
+    }
+
+
+def _read_text_member(path: Path, encoding: str = "utf-8-sig") -> str:
+    try:
+        return path.read_text(encoding=encoding, errors="replace")
+    except Exception:
+        return ""
+
+
+def _load_json_candidate(raw: str) -> Any:
+    try:
+        return json.loads(raw)
+    except Exception:
+        return None
+
+
+def _select_submission_data(candidates: list[tuple[str, Any]]) -> dict[str, Any] | None:
+    """从多个 JSON 中选择最像提交清单的一个。"""
+    best: tuple[int, dict[str, Any]] | None = None
+    for name, data in candidates:
+        if isinstance(data, list):
+            data = {"publications": data}
+        if not _looks_like_submission(data):
+            continue
+        score = 0
+        if Path(name).name.lower() == SUBMISSION_FILENAME:
+            score += 100
+        if _publication_entries(data):
+            score += 20
+        name_value, _ = _extract_teacher(data)
+        if name_value:
+            score += 10
+        if _ci_get(data, _PROFILE_KEYS) or _ci_get(data, _SECTION_LIST_KEYS):
+            score += 5
+        if best is None or score > best[0]:
+            best = (score, data)
+    return best[1] if best else None
 
 
 def _zip_has_submission(path: Path) -> bool:
-    """ZIP 中是否包含 submission.json（不落盘）。"""
+    """ZIP 中是否包含可识别的提交清单或 summary.md（不落盘）。"""
     try:
         with zipfile.ZipFile(path) as zf:
-            return any(Path(name).name == SUBMISSION_FILENAME for name in zf.namelist())
+            names = [name for name in zf.namelist() if not name.endswith("/")]
+            if not any(Path(name).suffix.lower() in (".json", ".md") for name in names):
+                return False
+            candidates: list[tuple[str, Any]] = []
+            for name in names:
+                suffix = Path(name).suffix.lower()
+                if suffix == ".json" and Path(name).name.lower() not in _EXCLUDED_JSON_NAMES:
+                    data = _load_json_candidate(zf.read(name).decode("utf-8-sig", errors="replace"))
+                    if data is not None:
+                        candidates.append((name, data))
+                elif suffix == ".md" and Path(name).name.lower() in SUMMARY_FILENAMES:
+                    parsed = _parse_summary_markdown(
+                        zf.read(name).decode("utf-8-sig", errors="replace")
+                    )
+                    if parsed.get("publications") or _extract_teacher(parsed)[0]:
+                        return True
+            return _select_submission_data(candidates) is not None
     except Exception:
         return False
 
 
 def _read_submission_json(path: Path) -> dict[str, Any] | None:
-    """读取 submission.json：支持目录、ZIP 或 JSON 文件本身。"""
+    """读取提交清单：支持目录、ZIP、JSON 文件或 summary.md。"""
     try:
         if path.is_dir():
-            file = path / SUBMISSION_FILENAME
-            if not file.is_file():
-                return None
-            return json.loads(file.read_text(encoding="utf-8-sig"))
+            preferred = path / SUBMISSION_FILENAME
+            if preferred.is_file():
+                data = _load_json_candidate(_read_text_member(preferred))
+                if isinstance(data, list):
+                    return {"publications": data} if data else None
+                if isinstance(data, dict) and _looks_like_submission(data):
+                    return data
+            candidates: list[tuple[str, Any]] = []
+            for json_file in sorted(path.rglob("*.json")):
+                if json_file.name.lower() in _EXCLUDED_JSON_NAMES:
+                    continue
+                data = _load_json_candidate(_read_text_member(json_file))
+                if data is not None:
+                    candidates.append((str(json_file.relative_to(path)), data))
+            selected = _select_submission_data(candidates)
+            if selected is not None:
+                return selected
+            for summary in _summary_candidates(path):
+                parsed = _parse_summary_markdown(_read_text_member(summary))
+                if parsed.get("publications") or _extract_teacher(parsed)[0]:
+                    return parsed
+            return None
+
         if path.suffix.lower() == ".zip":
             with zipfile.ZipFile(path) as zf:
-                members = [
-                    name for name in zf.namelist()
-                    if Path(name).name == SUBMISSION_FILENAME and not name.endswith("/")
-                ]
-                if not members:
-                    return None
-                member = min(members, key=lambda name: name.count("/"))
-                return json.loads(zf.read(member).decode("utf-8-sig"))
-        if path.name == SUBMISSION_FILENAME:
-            return json.loads(path.read_text(encoding="utf-8-sig"))
+                names = [name for name in zf.namelist() if not name.endswith("/")]
+                candidates = []
+                for name in names:
+                    if Path(name).suffix.lower() != ".json":
+                        continue
+                    if Path(name).name.lower() in _EXCLUDED_JSON_NAMES:
+                        continue
+                    data = _load_json_candidate(zf.read(name).decode("utf-8-sig", errors="replace"))
+                    if data is not None:
+                        candidates.append((name, data))
+                selected = _select_submission_data(candidates)
+                if selected is not None:
+                    return selected
+                for name in names:
+                    if Path(name).name.lower() in SUMMARY_FILENAMES and Path(name).suffix.lower() == ".md":
+                        parsed = _parse_summary_markdown(
+                            zf.read(name).decode("utf-8-sig", errors="replace")
+                        )
+                        if parsed.get("publications") or _extract_teacher(parsed)[0]:
+                            return parsed
+            return None
+
+        if path.suffix.lower() in (".json", ".md"):
+            if path.suffix.lower() == ".md":
+                parsed = _parse_summary_markdown(_read_text_member(path))
+                return parsed if parsed.get("publications") or _extract_teacher(parsed)[0] else None
+            data = _load_json_candidate(_read_text_member(path))
+            if isinstance(data, list):
+                return {"publications": data} if data else None
+            if isinstance(data, dict) and _looks_like_submission(data):
+                return data
     except Exception:
         return None
     return None
 
 
+def _has_direct_submission(directory: Path) -> bool:
+    """目录顶层是否直接放有提交清单（不递归，避免把上层目录误判为提交）。"""
+    if not directory.is_dir():
+        return False
+    for name in (SUBMISSION_FILENAME, *SUMMARY_FILENAMES):
+        candidate = directory / name
+        if candidate.is_file() and _read_submission_json(candidate) is not None:
+            return True
+    for json_file in sorted(directory.glob("*.json")):
+        if json_file.name.lower() in _EXCLUDED_JSON_NAMES:
+            continue
+        data = _load_json_candidate(_read_text_member(json_file))
+        if data is not None and _looks_like_submission(data):
+            return True
+    return False
+
+
 def _find_submission_sources(path: Path) -> list[Path]:
-    """返回提交根：包含 submission.json 的目录，或含该文件的 ZIP。"""
+    """返回可能的提交根：含 JSON / summary.md 的目录，或含这些文件的 ZIP。"""
     if path.is_file():
         if path.suffix.lower() == ".zip":
             return [path] if _zip_has_submission(path) else []
-        if path.name == SUBMISSION_FILENAME:
-            return [path.parent]
+        if path.suffix.lower() == ".json":
+            return [path] if _read_submission_json(path) is not None else []
+        if path.suffix.lower() == ".md":
+            return [path] if _read_submission_json(path) is not None else []
         return []
     if not path.is_dir():
         return []
-    if (path / SUBMISSION_FILENAME).is_file():
-        return [path]
 
     found: list[Path] = []
+    if _has_direct_submission(path):
+        found.append(path)
+
     for zip_file in sorted(path.glob("*.zip")):
         if _zip_has_submission(zip_file):
             found.append(zip_file)
-    for submission_file in sorted(path.rglob(SUBMISSION_FILENAME)):
-        parent = submission_file.parent
-        if parent != path and parent not in found:
-            found.append(parent)
+    for candidate in sorted(path.rglob("*")):
+        if not candidate.is_dir() or candidate == path:
+            continue
+        # 不深入已经是提交根的目录，避免重复发现
+        if any(parent in found for parent in candidate.parents):
+            continue
+        if _has_direct_submission(candidate):
+            found.append(candidate)
     return found
 
 
+def _submission_key(data: Any, item: Path) -> str:
+    """提取可用于去重的提交标识（兼容任意字段命名）。"""
+    if isinstance(data, dict):
+        for key in ("receiptId", "receipt_id", "submissionId", "submission_id", "id"):
+            value = _ci_get(data, (key,))
+            text = _as_text(value)
+            if text:
+                return text
+        name, _ = _extract_teacher(data)
+        publications = _publication_entries(data)
+        if name and publications:
+            titles = []
+            for publication in publications:
+                if isinstance(publication, dict):
+                    titles.append(_as_text(_ci_get(publication, _TITLE_KEYS)).lower())
+                elif isinstance(publication, str):
+                    titles.append(publication.strip().lower())
+            return f"{name}|{len(publications)}|{'|'.join(sorted(titles)[:5])}"
+    return str(item.resolve())
+
+
 def _dedupe_submissions(items: list[Path]) -> list[Path]:
-    """按 receiptId 去重（同一提交的 ZIP 与解压目录只保留一个）。"""
+    """按 receiptId / 教师名去重（同一提交的 ZIP 与解压目录只保留一个）。"""
     unique: list[Path] = []
     seen: set[str] = set()
     for item in items:
-        data = _read_submission_json(item)
-        key = ""
-        if isinstance(data, dict):
-            key = str(data.get("receiptId") or "")
-        key = key or str(item.resolve())
+        key = _submission_key(_read_submission_json(item), item)
         if key in seen:
             continue
         seen.add(key)
@@ -387,27 +839,153 @@ def _materialize_submission(path: Path) -> tuple[dict[str, Any] | None, Path]:
             ZipAdapter._safe_extract(path, target)
         except Exception:
             return _read_submission_json(path), target
+        # 优先找 submission.json；否则选择最像提交清单的 JSON / summary.md 所在目录
         matches = sorted(target.rglob(SUBMISSION_FILENAME))
-        root = matches[0].parent if matches else target
+        if matches:
+            root = matches[0].parent
+            return _read_submission_json(root), root
+        candidate_roots: list[Path] = []
+        for candidate in sorted(target.rglob("*")):
+            if not candidate.is_dir():
+                continue
+            if candidate != target and any(parent in candidate_roots for parent in candidate.parents):
+                continue
+            if _read_submission_json(candidate) is not None:
+                candidate_roots.append(candidate)
+        root = candidate_roots[0] if candidate_roots else target
         return _read_submission_json(root), root
     return _read_submission_json(path), path.parent
 
 
-def _submission_profile_text(data: dict[str, Any], limit: int = 4000) -> str:
-    """教师提交的课题组/研究方向自述。"""
+def _submission_profile_text(
+    data: dict[str, Any],
+    root: Path | None = None,
+    limit: int = 4000,
+) -> str:
+    """教师提交的课题组 / 研究方向自述，兼容 sections 与常见整文字段。"""
     chunks: list[str] = []
-    for section in data.get("sections") or []:
+    for section in _as_list(_ci_get(data, _SECTION_LIST_KEYS)):
+        if isinstance(section, str):
+            text = section.strip()
+            if text:
+                chunks.append(text)
+            continue
         if not isinstance(section, dict):
             continue
-        content = str(section.get("content") or "").strip()
+        content = _as_text(
+            _ci_get(section, ("content", "text", "description", "summary", "items"))
+        )
         if not content:
             continue
-        title = str(section.get("title") or "").strip()
+        title = _as_text(_ci_get(section, ("title", "name", "heading")))
         chunks.append((f"### {title}\n" if title else "") + content)
     text = "\n\n".join(chunks).strip()
-    if not text and isinstance(data.get("fullDocument"), str):
-        text = data["fullDocument"].strip()
+
+    if not text:
+        text = _as_text(_ci_get(data, _PROFILE_KEYS))
+    if not text and root is not None:
+        for summary in _summary_candidates(root):
+            text = _read_text_member(summary).strip()
+            if text:
+                break
     return text[:limit]
+
+
+def _publication_role(raw: dict[str, Any]) -> str:
+    role = _as_text(_ci_get(raw, _ROLE_KEYS)).lower()
+    if role in ROLES:
+        return role
+    if any(word in role for word in ("ref", "reference", "related", "cited")):
+        return "ref1" if "cite" not in role else "cited"
+    return "main"
+
+
+def _publication_date(raw: dict[str, Any]) -> str:
+    value = _ci_get(raw, _DATE_KEYS)
+    if isinstance(value, dict):
+        for key in ("date-parts", "date_parts", "year", "value", "text"):
+            nested = _ci_get(value, (key,))
+            if nested is not None:
+                text = _as_text(nested).strip("[]() ")
+                if text:
+                    match = re.search(r"(?:19|20)\d{2}", text)
+                    return match.group(0) if match else text[:40]
+    text = _as_text(value).strip("[]() ")
+    match = re.search(r"(?:19|20)\d{2}", text)
+    return match.group(0) if match else text[:40]
+
+
+def _normalize_publication(raw: Any) -> dict[str, Any] | None:
+    """把任意命名的论文条目归一化为内部字段。"""
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        if DOI_RE.search(text) or text.lower().startswith(("http://", "https://")):
+            return {"title": "", "url": text}
+        return {"title": text}
+    if not isinstance(raw, dict):
+        return None
+
+    title = _as_text(_ci_get(raw, _TITLE_KEYS))
+    url = _as_text(_ci_get(raw, _URL_KEYS))
+    doi = _as_text(_ci_get(raw, _DOI_KEYS))
+    arxiv_id = _as_text(_ci_get(raw, _ARXIV_KEYS))
+    pdf_value = _ci_get(raw, _PDF_KEYS)
+    pdf = ""
+    if isinstance(pdf_value, dict):
+        pdf = _as_text(_ci_get(pdf_value, ("path", "url", "href", "name")))
+    else:
+        pdf = _as_text(pdf_value)
+
+    # 裸 DOI / arXiv 值兜底
+    if not doi:
+        doi = extract_doi(url) or extract_doi(title)
+    if not arxiv_id:
+        arxiv_id = extract_arxiv_id(url) or extract_arxiv_id(title)
+    if not url and doi:
+        url = f"https://doi.org/{doi}"
+    if not url and arxiv_id:
+        url = f"https://arxiv.org/abs/{arxiv_id}"
+    if not title and url:
+        stripped = url.split("?", 1)[0].rstrip("/")
+        title = stripped.rsplit("/", 1)[-1].replace("_", " ").replace("-", " ").strip()
+
+    return {
+        "title": title,
+        "url": url,
+        "doi": doi,
+        "arxiv_id": arxiv_id,
+        "pdf": pdf,
+        "importance": _as_text(_ci_get(raw, _IMPORTANCE_KEYS)),
+        "notes": _as_text(_ci_get(raw, _NOTES_KEYS)),
+        "authors": _split_authors(_ci_get(raw, _AUTHOR_KEYS)),
+        "venue": _as_text(_ci_get(raw, _VENUE_KEYS)),
+        "publish_date": _publication_date(raw),
+        "role": _publication_role(raw),
+        "is_core_journal": _ci_get(raw, ("is_core_journal", "core", "isCore")) not in (False, "false", "0", 0),
+    }
+
+
+def _publications_from_data(data: dict[str, Any]) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw in _publication_entries(data):
+        pub = _normalize_publication(raw)
+        if not pub:
+            continue
+        key = (
+            pub.get("doi")
+            or pub.get("arxiv_id")
+            or pub.get("url")
+            or pub.get("title")
+            or ""
+        ).lower().strip()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        normalized.append(pub)
+    return normalized
 
 
 def _build_publication_context(
@@ -417,12 +995,30 @@ def _build_publication_context(
     profile: str,
 ) -> str:
     """把一条 publication 记录转换为可供分析层读取的 Markdown 上下文。"""
-    title = str(pub.get("title") or "").strip() or "Untitled"
-    url = str(pub.get("url") or "").strip()
-    importance = str(pub.get("importance") or "").strip()
-    notes = str(pub.get("notes") or "").strip()
+    title = _as_text(pub.get("title")) or "Untitled"
+    url = _as_text(pub.get("url"))
+    importance = _as_text(pub.get("importance"))
+    notes = _as_text(pub.get("notes"))
+    doi = _as_text(pub.get("doi"))
+    arxiv_id = _as_text(pub.get("arxiv_id"))
+    venue = _as_text(pub.get("venue"))
+    publish_date = _as_text(pub.get("publish_date"))
+    authors = pub.get("authors") or []
 
     parts = [f"# {title}"]
+    meta: list[str] = []
+    if authors:
+        meta.append("**Authors:** " + ", ".join(str(author) for author in authors))
+    if venue:
+        meta.append(f"**Venue:** {venue}")
+    if publish_date:
+        meta.append(f"**Year:** {publish_date}")
+    if doi:
+        meta.append(f"**DOI:** {doi}")
+    if arxiv_id:
+        meta.append(f"**arXiv:** {arxiv_id}")
+    if meta:
+        parts.append("\n".join(meta))
     if url:
         parts.append(f"**Source URL:** {url}")
     if importance:
@@ -437,18 +1033,34 @@ def _build_publication_context(
     return "\n\n".join(parts)
 
 
+def _submission_pdfs(root: Path) -> list[Path]:
+    if not root.is_dir():
+        return []
+    return sorted(
+        pdf for pdf in root.rglob("*")
+        if pdf.is_file() and pdf.suffix.lower() == ".pdf"
+    )
+
+
 def _resolve_submission_pdf(root: Path, raw: Any, used: set[Path]) -> Path | None:
-    """解析 publication.pdf 字段（相对提交根目录）。"""
-    if not isinstance(raw, str) or not raw.strip():
+    """解析 publication 的 pdf 字段（相对提交根目录），兼容字符串 / 字典。"""
+    text = _as_text(raw)
+    if not text:
         return None
-    raw_path = Path(raw.strip())
-    if raw_path.is_absolute():
-        return None  # 不接受提交包中的绝对路径
-    candidates = [root / raw_path, root / "papers" / raw_path.name]
+    raw_path = Path(text.replace("\\", "/"))
+    if raw_path.is_absolute() or ".." in raw_path.parts:
+        return None  # 不接受提交包中的绝对路径 / 目录穿越
     try:
         root_resolved = root.resolve()
     except Exception:
         root_resolved = root
+
+    candidates = [
+        root / raw_path,
+        root / "papers" / raw_path,
+        root / "papers" / raw_path.name,
+        root / raw_path.name,
+    ]
     for candidate in candidates:
         try:
             resolved = candidate.resolve()
@@ -461,34 +1073,59 @@ def _resolve_submission_pdf(root: Path, raw: Any, used: set[Path]) -> Path | Non
             and resolved.is_relative_to(root_resolved)
         ):
             return resolved
+
+    # 文件名大小写不一致时按名称兜底
+    wanted = raw_path.name.lower()
+    for pdf in _submission_pdfs(root):
+        if pdf.name.lower() == wanted and pdf not in used:
+            return pdf
     return None
 
 
+def _cjk_runs(text: str) -> list[str]:
+    return [run for run in re.findall(r"[㐀-鿿]{2,}", text or "")]
+
+
 def _match_submission_pdf(
-    papers_dir: Path,
+    root: Path,
     title: str,
     doi: str,
     arxiv_id: str,
     used: set[Path],
 ) -> Path | None:
-    """在 papers/ 中按 DOI、arXiv ID 或标题关键词匹配 PDF。"""
-    if not papers_dir.is_dir():
+    """在整个提交包内按 DOI、arXiv ID 或标题（含中文）匹配 PDF。"""
+    pdfs = [pdf for pdf in _submission_pdfs(root) if pdf not in used]
+    if not pdfs:
         return None
-    doi_slug = re.sub(r"[^0-9a-z]+", "", doi.lower())
-    arxiv_slug = re.sub(r"[^0-9a-z]+", "", arxiv_id.lower())
+
+    doi_slug = re.sub(r"[^0-9a-z]+", "", (doi or "").lower())
+    arxiv_slug = re.sub(r"[^0-9a-z]+", "", (arxiv_id or "").lower())
     title_words = [
         word
-        for word in re.sub(r"[^0-9a-z]+", " ", title.lower()).split()
+        for word in re.sub(r"[^0-9a-z]+", " ", (title or "").lower()).split()
         if len(word) > 3
     ][:6]
+    cjk_title = "".join(_cjk_runs(title))
+    title_slug = re.sub(r"[^0-9a-z㐀-鿿]+", "", (title or "").lower())
 
-    for pdf in sorted(papers_dir.rglob("*.pdf")):
-        if pdf in used:
-            continue
-        name_slug = re.sub(r"[^0-9a-z]+", "", pdf.name.lower())
+    for pdf in pdfs:
+        stem = pdf.stem.lower()
+        name_slug = re.sub(r"[^0-9a-z]+", "", stem)
+        cjk_name = "".join(_cjk_runs(stem))
         if doi_slug and doi_slug in name_slug:
             return pdf
         if arxiv_slug and arxiv_slug in name_slug:
+            return pdf
+        if len(title_slug) >= 8 and title_slug in re.sub(
+            r"[^0-9a-z㐀-鿿]+", "", stem
+        ):
+            return pdf
+        if cjk_title and (
+            cjk_title in cjk_name or (len(cjk_name) >= 4 and cjk_name in cjk_title)
+        ):
+            return pdf
+        # 任意一个足够长的中文标题片段命中即可（提交包文件名常被截断）
+        if any(len(run) >= 3 and run in cjk_name for run in _cjk_runs(title)):
             return pdf
         if title_words and all(word in name_slug for word in title_words):
             return pdf
@@ -499,75 +1136,103 @@ def _papers_from_submission(
     data: dict[str, Any],
     root: Path,
     origin: str,
+    fallback_teacher: str = "",
 ) -> list[SourcePaper]:
-    teacher = data.get("teacher") or {}
-    teacher_name = str(teacher.get("name") or "").strip()
-    institute = str(teacher.get("institute") or "").strip()
-    profile = _submission_profile_text(data)
-    papers_dir = root / "papers"
+    teacher_name, institute = _extract_teacher(data)
+    if not teacher_name:
+        teacher_name = fallback_teacher
+    profile = _submission_profile_text(data, root=root)
+    publications = _publications_from_data(data)
 
     papers: list[SourcePaper] = []
     used_pdfs: set[Path] = set()
-    for pub in data.get("publications") or []:
-        if not isinstance(pub, dict):
-            continue
-        title = str(pub.get("title") or "").strip()
-        url = str(pub.get("url") or "").strip()
-        doi = str(pub.get("doi") or "").strip() or extract_doi(url)
-        arxiv_id = str(pub.get("arxiv_id") or "").strip() or extract_arxiv_id(url)
-        hint: dict[str, Any] = {"title": title, "is_core_journal": True}
+    for pub in publications:
+        title = _as_text(pub.get("title"))
+        url = _as_text(pub.get("url"))
+        doi = _as_text(pub.get("doi"))
+        arxiv_id = _as_text(pub.get("arxiv_id"))
+        hint: dict[str, Any] = {
+            "title": title,
+            "is_core_journal": bool(pub.get("is_core_journal", True)),
+        }
         if doi:
             hint["doi"] = doi
         if arxiv_id:
             hint["arxiv_id"] = arxiv_id
+        if pub.get("authors"):
+            hint["authors"] = pub["authors"]
+        if pub.get("publish_date"):
+            hint["publish_date"] = pub["publish_date"]
+        if pub.get("venue"):
+            hint["venue"] = pub["venue"]
 
         context = _build_publication_context(pub, teacher_name, institute, profile)
         pdf = _resolve_submission_pdf(root, pub.get("pdf"), used_pdfs)
         if pdf is None:
-            pdf = _match_submission_pdf(papers_dir, title, doi, arxiv_id, used_pdfs)
+            pdf = _match_submission_pdf(root, title, doi, arxiv_id, used_pdfs)
 
+        role = str(pub.get("role") or "main")
+        if role not in ROLES:
+            role = "main"
         if pdf is not None:
             used_pdfs.add(pdf)
             papers.append(
                 SourcePaper(
                     path=pdf,
-                    role="main",
+                    role=role,
                     prefix_text=context,
                     metadata_hint=hint,
                     origin=origin,
                 )
             )
-        else:
+        elif title or url:
             papers.append(
                 SourcePaper(
                     path=None,
-                    role="main",
+                    role=role,
                     inline_text=context,
                     metadata_hint=hint,
                     origin=origin,
                 )
             )
 
-    # papers/ 中未被 publications 引用的 PDF 也作为代表作处理
-    if papers_dir.is_dir():
-        for pdf in sorted(papers_dir.rglob("*.pdf")):
-            if pdf in used_pdfs:
-                continue
-            papers.append(SourcePaper(path=pdf, role="main", origin=origin))
+    # 提交包内未被 publications 引用的 PDF 也作为代表作处理
+    for pdf in _submission_pdfs(root):
+        if pdf in used_pdfs:
+            continue
+        used_pdfs.add(pdf)
+        papers.append(SourcePaper(path=pdf, role="main", origin=origin))
+
+    # 只有文字自述、没有论文条目 / PDF 时，仍生成一份最小可分析输入
+    if not papers and profile:
+        title = f"{teacher_name or '教师'} research profile".strip()
+        papers.append(
+            SourcePaper(
+                path=None,
+                role="main",
+                inline_text=f"# {title}\n\n{profile}",
+                metadata_hint={"title": title, "is_core_journal": True},
+                origin=origin,
+            )
+        )
     return papers
 
 
 class SubmissionAdapter:
-    """教师提交包适配器：``raw_data`` 中的 ZIP / 目录，核心是 submission.json。
+    """教师提交包适配器：``raw_data`` 中的 ZIP / 目录。
+
+    不绑定单一 schema：会扫描任意 JSON 与 ``summary.md``，并归一化常见字段别名
+    （``teacher/basicInfo/applicant``、``publications/papers/works``、
+    ``title/paperTitle``、``url/link``、``importance/contribution`` 等）。
 
     支持的结构::
 
         raw_data/submission-<receipt>.zip
-            <receipt>/submission.json
-            <receipt>/papers/*.pdf       # 可选
-            <receipt>/summary.md
+            <receipt>/submission.json    # 或 info.json / data.json / ...
+            <receipt>/papers/*.pdf       # 可选，按 DOI/arXiv/标题（含中文）匹配
+            <receipt>/summary.md         # 可替代 JSON 提供姓名、单位与论文
 
-        raw_data/<receipt>/submission.json
+        raw_data/<receipt>/summary.md + PDF
     """
 
     name = "submission-bundle"
@@ -587,21 +1252,201 @@ class SubmissionAdapter:
         data, materialized_root = _materialize_submission(roots[0])
         if not isinstance(data, dict):
             raise ValueError(f"无法读取提交文件: {roots[0]}")
-        return _papers_from_submission(data, materialized_root, origin=str(path))
+        fallback = _teacher_from_summary(materialized_root) or _teacher_from_path(roots[0])
+        return _papers_from_submission(
+            data,
+            materialized_root,
+            origin=str(path),
+            fallback_teacher=fallback,
+        )
+
+
+def _teacher_from_summary(root: Path) -> str:
+    if not root.is_dir():
+        return ""
+    for summary in _summary_candidates(root):
+        parsed = _parse_summary_markdown(_read_text_member(summary))
+        name, _ = _extract_teacher(parsed)
+        if name:
+            return name
+    return ""
+
+
+def _teacher_from_path(path: Path) -> str:
+    """从目录名 / ZIP 名推导教师姓名；无法可靠判断时返回空。"""
+    name = path.stem if path.is_file() else path.name
+    name = re.sub(r"^(submission|submit|teacher|mentor)[-_ ]*", "", name, flags=re.IGNORECASE)
+    if not name:
+        return ""
+    generic = {
+        "raw_data", "rawdata", "data", "input", "inputs", "submissions",
+        "submission", "papers", "output", "outputs", "temp", "tmp",
+        "downloads", "download", "files",
+    }
+    if name.lower() in generic:
+        return ""
+    # 回执号 / UUID / 日期之类的名称不是姓名
+    if re.fullmatch(r"[\w-]*\d{4,}[\w-]*", name):
+        return ""
+    if re.fullmatch(r"[0-9a-fA-F-]{16,}", name):
+        return ""
+    return name if len(name) <= 40 else ""
+
+
+_REQUIREMENT_KEYS = (
+    "requirements", "requirement", "request", "requests", "expectations",
+    "expectation", "teacherRequirements", "teacher_requirements", "message",
+    "messages", "remarks", "remark", "teacherNotes", "teacher_notes",
+)
+
+
+def _strip_publication_sections(text: str) -> str:
+    """从 summary.md 全文中截掉论文列表，只保留教师要求 / 自述部分。"""
+    if not text:
+        return ""
+    parts = re.split(
+        r"\n\s*#{2,4}\s*(?:重要论文|代表论文|代表性成果|论文列表|Publications?)\b",
+        text,
+        maxsplit=1,
+        flags=re.IGNORECASE,
+    )
+    return parts[0].strip()
+
+
+def extract_teacher_requirements(input_path: str | Path) -> str:
+    """读取教师在提交包中填写的要求 / 研究方向 / 招生说明。
+
+    该文本会写入 ``data/<teacher>/teacher_requirements.md``，并以最高优先级
+    注入所有分析提示词；论文信息只作为第二优先级的事实依据。
+    """
+    path = Path(input_path).expanduser()
+    if not path.exists():
+        return ""
+
+    roots = _dedupe_submissions(_find_submission_sources(path))
+    if len(roots) > 1:
+        return ""
+    data: dict[str, Any] | None = None
+    root = path
+    if len(roots) == 1:
+        data, root = _materialize_submission(roots[0])
+    elif path.suffix.lower() == ".md" and (
+        path.name.lower() in SUMMARY_FILENAMES
+        or "require" in path.name.lower()
+        or "要求" in path.name
+    ):
+        return _requirements_from_text(_read_text_member(path))
+
+    if not isinstance(data, dict):
+        return ""
+
+    chunks: list[str] = []
+    for section in _as_list(_ci_get(data, _SECTION_LIST_KEYS)):
+        if isinstance(section, str):
+            text = section.strip()
+        elif isinstance(section, dict):
+            text = _as_text(
+                _ci_get(section, ("content", "text", "description", "summary", "items"))
+            )
+        else:
+            text = ""
+        if text:
+            title = _as_text(_ci_get(section, ("title", "name", "heading")))
+            chunks.append((f"## {title}\n\n" if title else "") + text)
+
+    for key in _REQUIREMENT_KEYS:
+        text = _as_text(_ci_get(data, (key,)))
+        if text:
+            chunks.append(text)
+
+    teacher = _ci_get(data, ("teacher", "basicInfo", "applicant", "profile"))
+    if isinstance(teacher, dict):
+        notes = _as_text(_ci_get(teacher, ("notes", "remarks", "requirements", "message")))
+        if notes:
+            chunks.append("## 导师备注\n\n" + notes)
+
+    full_document = _as_text(_ci_get(data, ("fullDocument", "full_document")))
+    if full_document and full_document.lower() not in ("none", "null", "nan"):
+        chunks.append(_requirements_from_text(full_document))
+
+    # submission.json 缺少自述时，从 summary.md 提取（去掉论文列表部分）
+    if not chunks and root.is_dir():
+        for summary in _summary_candidates(root):
+            chunks.append(_requirements_from_text(_read_text_member(summary)))
+
+    # 去重并保持顺序
+    seen: set[str] = set()
+    unique: list[str] = []
+    for chunk in chunks:
+        chunk = chunk.strip()
+        if not chunk or chunk in seen:
+            continue
+        seen.add(chunk)
+        unique.append(chunk)
+    return "\n\n".join(unique)[:8000]
+
+
+def _requirements_from_text(text: str) -> str:
+    text = _strip_publication_sections(text or "")
+    # 去掉只有标题、没有实际内容的片段
+    lines = [line for line in text.splitlines() if line.strip()]
+    return "\n".join(lines).strip()
+
+
+def list_submission_sources(input_path: str | Path) -> list[Path]:
+    """列出输入中识别到的每一份教师提交（已按回执号 / 教师名去重）。"""
+    path = Path(input_path).expanduser()
+    if not path.exists():
+        return []
+    return _dedupe_submissions(_find_submission_sources(path))
+
+
+def _teacher_from_json_input(path: Path) -> str:
+    """从普通清单 JSON（ManifestAdapter 场景）中读取教师字段。"""
+    candidates: list[Path] = []
+    if path.is_file() and path.suffix.lower() == ".json":
+        candidates = [path]
+    elif path.is_dir():
+        candidates = [
+            item for item in sorted(path.glob("*.json"))
+            if item.name.lower() not in _EXCLUDED_JSON_NAMES
+        ]
+    names: set[str] = set()
+    for candidate in candidates:
+        data = _load_json_candidate(_read_text_member(candidate))
+        if not isinstance(data, dict):
+            continue
+        name, _ = _extract_teacher(data)
+        if name:
+            names.add(name)
+    return next(iter(names)) if len(names) == 1 else ""
 
 
 def discover_submission_teacher(input_path: str | Path) -> str | None:
-    """从提交包中读取教师姓名（用于自动推导报告对象）。"""
+    """从提交包 / 清单中读取教师姓名（用于自动推导报告对象）。"""
     path = Path(input_path).expanduser()
     roots = _dedupe_submissions(_find_submission_sources(path))
-    if len(roots) != 1:
+    if len(roots) > 1:
+        # 多份提交时无法自动确定单一教师；批量模式会逐份推导。
         return None
-    data = _read_submission_json(roots[0])
-    if not isinstance(data, dict):
-        return None
-    teacher = data.get("teacher") or {}
-    name = str(teacher.get("name") or "").strip()
-    return name or None
+    if len(roots) == 1:
+        data = _read_submission_json(roots[0])
+        if isinstance(data, dict):
+            name, _ = _extract_teacher(data)
+            if name:
+                return name
+        materialized, root = _materialize_submission(roots[0])
+        if isinstance(materialized, dict):
+            name, _ = _extract_teacher(materialized)
+            if name:
+                return name
+        fallback = (
+            _teacher_from_summary(root)
+            or _teacher_from_path(roots[0])
+        )
+        if fallback:
+            return fallback
+    return _teacher_from_json_input(path) or None
 
 
 class ManifestAdapter:

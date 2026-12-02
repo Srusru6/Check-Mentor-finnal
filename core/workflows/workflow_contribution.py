@@ -181,7 +181,8 @@ Example Output:
         analysis_text = "\n\n".join(analysis_parts)
 
         prompt = ChatPromptTemplate.from_messages([
-            ("system", """You are a pragmatic and knowledgeable academic mentor, tasked with writing a summary of a professor's research for a bright, motivated undergraduate student.
+            ("system", """{requirements_block}
+You are a pragmatic and knowledgeable academic mentor, tasked with writing a summary of a professor's research for a bright, motivated undergraduate student.
 
 **Your Goal:** Transform a list of individual paper analyses into a coherent, educational, and grounded narrative.
 **Your Audience:** A smart undergraduate who is familiar with basic concepts but needs a clear guide to this specific field.
@@ -198,7 +199,7 @@ Example Output:
 **Key Instructions:**
 
 1.  **Content - Section 1: Research Directions (What they do):**
-    *   Identify 3-5 primary research themes.
+    *   If teacher requirements list research directions, use them as the authoritative framing and keep every listed direction; otherwise identify 3-5 primary research themes from the papers.
     *   For each theme, write a fluid paragraph. Start with the *problem* or *goal*, then describe the *approach*.
     *   **"Prudent Explanation":** If you use a specialized term (e.g., "topological photonics"), briefly explain it in simple terms within parentheses, but only if you are sure. If unsure, use the term as is.
 
@@ -227,7 +228,13 @@ You MUST provide a JSON response with a `research_directions` key (a list of str
 
         # 尝试使用 Gemini (如果配置了)；失败或未配置时回退主 LLM
         try:
-            raw_output_obj = self._synthesize_with_gemini_first(prompt, {"analysis_text": analysis_text})
+            raw_output_obj = self._synthesize_with_gemini_first(
+                prompt,
+                {
+                    "analysis_text": analysis_text,
+                    "requirements_block": self.requirements_block(),
+                },
+            )
         except Exception as e:
             print(f"    🔴 Critical Error: Main LLM synthesis also failed: {e}")
             return {

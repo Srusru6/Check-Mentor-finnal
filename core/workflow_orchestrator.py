@@ -61,9 +61,18 @@ class WorkflowOrchestrator:
         test_mode: bool,
         data_root: Optional[str | Path] = None,
         output_language: str = "Chinese",
+        teacher_requirements: Optional[str] = None,
+        include_web_research: Optional[bool] = None,
     ):
         """
         初始化所有LLM实例、工作流以及配置。
+
+        Args:
+            teacher_requirements: 教师在提交包中填写的要求 / 研究方向。最高优先级，
+                会注入三条工作流的所有提示词。为 ``None`` 时尝试读取
+                ``data_root/teacher_requirements.md``。
+            include_web_research: 是否把公开网络检索写入报告。``None`` 时使用
+                ``REPORT_OFFICIAL``（官方版默认不纳入）。
         """
         self._print_section_header("学术开盒demo - 整体流程", level=1)
         print("⚙️  Initializing Workflow Orchestrator...")
@@ -74,30 +83,60 @@ class WorkflowOrchestrator:
         # 允许外部指定数据根目录（应直接指向包含 main/ref1/ref2 的目录），
         # 默认仍为 data/{professor_name}
         self.data_root = Path(data_root) if data_root else Path(f"data/{self.professor_name}")
-        
+        if teacher_requirements is None:
+            requirements_file = self.data_root / "teacher_requirements.md"
+            if requirements_file.is_file():
+                teacher_requirements = requirements_file.read_text(
+                    encoding="utf-8", errors="replace"
+                ).strip()
+        self.teacher_requirements = (teacher_requirements or "").strip()
+        self.include_web_research = (
+            (not config.REPORT_OFFICIAL)
+            if include_web_research is None
+            else bool(include_web_research)
+        )
+        if self.teacher_requirements:
+            print(
+                f"  -> 教师要求已载入（最高优先级，{len(self.teacher_requirements)} 字）"
+            )
+        if not self.include_web_research:
+            print("  -> 官方报告模式：不展示公开网络检索章节")
+
         # 1. 统一初始化LLM实例：前置总结（front）+ 最终成文（final）
         front_llm = create_front_llm()
         final_llm = create_final_llm()
         fallback_llm = create_fallback_llm()
+        # 公开网络信息检索复用前置模型来生成检索词
+        self.front_llm = front_llm
         # Gemini 为可选综合模型；未配置（或禁用）时综合/翻译使用 final_llm
         gemini_llm = create_gemini_llm(timeout=30)
         print(f"  -> Front LLM: {config.LLM_MODEL_FRONT} | Final LLM: {config.LLM_MODEL_FINAL}")
 
         # 2. 将LLM实例注入到各个工作流中
         self.contribution_workflow = ContributionWorkflow(
-            front_llm, fallback_llm, gemini_llm, final_llm=final_llm
+            front_llm, fallback_llm, gemini_llm, final_llm=final_llm,
+            requirements=self.teacher_requirements,
         )
         self.field_problems_workflow = FieldProblemsWorkflow(
-            front_llm, fallback_llm, gemini_llm, final_llm=final_llm
+            front_llm, fallback_llm, gemini_llm, final_llm=final_llm,
+            requirements=self.teacher_requirements,
         )
         # 传递测试模式标志，以便在测试模式下进行更稳健的回退处理
         self.undergrad_projects_workflow = UndergradProjectsWorkflow(
             front_llm, fallback_llm, gemini_llm,
             test_mode=self.test_mode, final_llm=final_llm,
+            requirements=self.teacher_requirements,
         )
 
         # 3. 初始化最终分析器，使用最终成文模型生成/翻译报告
-        self.final_analyzer = FinalAnalyzer(self.professor_name, final_llm, gemini_llm)
+        self.final_analyzer = FinalAnalyzer(
+            self.professor_name,
+            final_llm,
+            gemini_llm,
+            requirements=self.teacher_requirements,
+            official=not self.include_web_research,
+            output_language=self.output_language,
+        )
         
         # 4. 初始化元数据管理器
         self.metadata_manager = MetadataManager()
@@ -314,12 +353,48 @@ class WorkflowOrchestrator:
 
         print("\n--- 所有工作流执行完毕 ---\n")
 
+        # 步骤 2.5: 自动检索公开网络信息（失败不影响主报告）
+        web_research = None
+        if config.WEB_RESEARCH_ENABLED and self.include_web_research:
+            print("\n🌐 [Web Research] 检索公开学术信息...")
+            try:
+                from .web_research import WebResearcher
+
+                researcher = WebResearcher(
+                    self.professor_name,
+                    cache_dir=config.CACHE_DIR / "web_research",
+                    enabled=True,
+                    tavily_api_key=config.TAVILY_API_KEY,
+                    mailto=config.OPENALEX_MAILTO,
+                    openalex_api_key=config.OPENALEX_API_KEY,
+                    timeout=config.WEB_RESEARCH_TIMEOUT,
+                    max_papers=config.WEB_RESEARCH_MAX_PAPERS,
+                    max_queries=config.WEB_RESEARCH_MAX_QUERIES,
+                )
+                web_research = researcher.collect(main_papers, query_llm=self.front_llm)
+                stats = web_research.get("stats", {})
+                print(
+                    "  -> 网络证据: "
+                    f"{stats.get('evidence', 0)} 条 "
+                    f"(论文 {stats.get('papers_matched', 0)}, "
+                    f"主题 {stats.get('topic_results', 0)}, "
+                    f"网页 {stats.get('web_results', 0)}, "
+                    f"作者档案 {'是' if stats.get('author_matched') else '否'})"
+                )
+                log_workflow_output("web_research", web_research)
+            except Exception as e:
+                print(f"  ⚠️ 网络信息检索失败，跳过该章节: {e}")
+        elif not self.include_web_research:
+            print("\n🌐 [Web Research] 官方报告模式，跳过公开网络检索章节。")
+        else:
+            print("\n🌐 [Web Research] 已禁用（WEB_RESEARCH=0 或离线模式），跳过。")
+
         # 步骤 3: 整合结果并生成最终报告
         self._print_section_header("任务三：整合结果并生成最终报告", level=2)
-        
-        # 分别生成报告主体（前三章）和附录（第四章）
-        report_body = self.final_analyzer.generate_report_body(all_results)
-        report_appendix = self.final_analyzer.generate_report_appendix(all_results)
+
+        # 分别生成报告主体（前四章）和附录（数据来源）
+        report_body = self.final_analyzer.generate_report_body(all_results, web_research=web_research)
+        report_appendix = self.final_analyzer.generate_report_appendix(all_results, web_research=web_research)
 
         # 步骤 4: 将报告翻译为中文
         self._print_section_header("任务四：翻译报告为中文", level=2)
@@ -337,3 +412,16 @@ class WorkflowOrchestrator:
         print(f"\n✅ 最终报告已保存至: {report_filename}")
 
         self._print_section_header("学术开盒完成", level=1)
+
+        summary = {
+            "status": "success",
+            "teacher": self.professor_name,
+            "report": str(report_filename),
+        }
+        if web_research is not None:
+            summary["web_research"] = {
+                "enabled": web_research.get("enabled", False),
+                "queries": web_research.get("queries", []),
+                "stats": web_research.get("stats", {}),
+            }
+        return summary

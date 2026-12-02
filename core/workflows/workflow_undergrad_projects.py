@@ -35,11 +35,14 @@ class UndergradProjectsWorkflow(BaseWorkflow):
     """
 
     def __init__(self, main_llm, fallback_llm=None, gemini_llm=None,
-                 test_mode: bool = False, final_llm=None):
+                 test_mode: bool = False, final_llm=None, requirements: str = ""):
         """
         初始化工作流，接收外部传入的LLM实例。
         """
-        super().__init__(main_llm, fallback_llm, gemini_llm, final_llm=final_llm)
+        super().__init__(
+            main_llm, fallback_llm, gemini_llm, final_llm=final_llm,
+            requirements=requirements,
+        )
         # 是否运行在测试模式（由编排器传入）
         self.test_mode = test_mode
 
@@ -69,7 +72,8 @@ class UndergradProjectsWorkflow(BaseWorkflow):
                         recency_note = "\n\n**RECENCY NOTE**: This is an older paper. While foundational concepts remain valuable, consider whether the techniques or approaches are still current in the field. Older papers may be more accessible (using well-established methods) but might not reflect modern research directions."
         
         prompt = ChatPromptTemplate.from_messages([
-            ("system", """You are an experienced professor evaluating papers for potential undergraduate research projects. Your goal is to find projects that are not only feasible but also relevant to your own research interests and valuable for a student's growth.
+            ("system", """{requirements_block}
+You are an experienced professor evaluating papers for potential undergraduate research projects. Your goal is to find projects that are not only feasible but also relevant to your own research interests and valuable for a student's growth.
 
 You will be given a summary of your own core research contributions and the content of a candidate paper. You must evaluate the paper based on the following four criteria. Each score MUST be a float between 0.0 and 1.0.
 
@@ -80,7 +84,7 @@ You will be given a summary of your own core research contributions and the cont
 
 **Evaluation Criteria:**
 
-1.  **Topical Relevance (Weight: 40%)**: How closely does this paper's topic align with YOUR core research summary?
+1.  **Topical Relevance (Weight: 40%)**: How closely does this paper's topic align with YOUR core research summary and, when provided, the teacher's stated research directions?
     - 1.0: Directly related to a key theme in your summary.
     - 0.5: Tangentially related, or on a neighboring topic.
     - 0.0: Completely unrelated.
@@ -128,7 +132,8 @@ IMPORTANT: Output ONLY the JSON object above. Do NOT include any extra text, cod
                 "paper_content": smart_truncate(paper_content, MAX_PAPER_CHARS),
                 "contribution_summary": contribution_summary,
                 "metadata_context": metadata_context,
-                "recency_note": recency_note
+                "recency_note": recency_note,
+                "requirements_block": self.requirements_block(),
             })
             raw_text = getattr(result_obj, "content", result_obj)
             # 尝试严格解析
@@ -222,16 +227,18 @@ Example Output:
         else:
             print(f"    -> Number of suitable papers ({len(suitable_papers)}) is manageable. Using all for synthesis.")
         
-        prompt = ChatPromptTemplate.from_template("""You are a helpful academic advisor. Based on a list of papers suitable for undergraduates, create a summary of potential research project areas.
+        prompt = ChatPromptTemplate.from_template("""{requirements_block}
+You are a helpful academic advisor. Based on a list of papers suitable for undergraduates, create a summary of potential research project areas.
 
 The evaluated papers are provided below:
 {papers_json}
 
 Your summary should:
-1. Group the project ideas into 2-3 thematic areas.
-2. Provide a brief, encouraging narrative about why these areas are exciting for undergraduate research.
+1. Group the project ideas into 2-3 thematic areas. When teacher requirements list research directions, the thematic areas MUST follow those directions.
+2. Provide a brief, encouraging narrative about why these areas are exciting for undergraduate research. If teacher requirements include expectations for undergraduate students (e.g., curiosity, hands-on work, independent thinking), reflect them naturally in the narrative.
 3. Be about 150-200 words.
 4. IMPORTANT: Do NOT identify yourself as an AI. Do NOT start with "Here is a summary" or "Based on the papers". Start directly with the summary content.
+5. Do NOT add machine-process language, caveats, or disclaimers.
 
 Synthesized Summary of Project Suggestions:""")
 
@@ -239,7 +246,13 @@ Synthesized Summary of Project Suggestions:""")
 
         # 尝试使用 Gemini (如果配置了)；失败或未配置时回退主 LLM
         try:
-            result = self._synthesize_with_gemini_first(prompt, {"papers_json": papers_json_str})
+            result = self._synthesize_with_gemini_first(
+                prompt,
+                {
+                    "papers_json": papers_json_str,
+                    "requirements_block": self.requirements_block(),
+                },
+            )
         except Exception as e:
             print(f"    🔴 Critical Error: Main LLM synthesis also failed: {e}")
             return "Failed to synthesize project suggestions."

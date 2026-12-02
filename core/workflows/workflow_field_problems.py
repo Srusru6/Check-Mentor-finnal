@@ -152,7 +152,8 @@ class FieldProblemsWorkflow(BaseWorkflow):
         print("    -> Synthesizing hot topics from top-rated papers...")
 
         prompt = ChatPromptTemplate.from_messages([
-            ("system", """You are a senior research analyst. You have been given a list of top-rated papers from a specific field. Your task is to synthesize this information into a coherent overview of the field's hot topics.
+            ("system", """{requirements_block}
+You are a senior research analyst. You have been given a list of top-rated papers from a specific field. Your task is to synthesize this information into a coherent overview of the field's hot topics.
 
 The papers are provided below, each with a title, the core problem it addresses, and a justification for its high rating.
 ---
@@ -173,7 +174,7 @@ Your final output MUST be a JSON object with the following structure:
 
 Instructions:
 1.  Read through all the provided paper details.
-2.  Identify 2-4 overarching themes or "hot topics" that emerge from the collective 'Identified Problem' fields.
+2.  Identify 2-4 overarching themes or "hot topics" that emerge from the collective 'Identified Problem' fields. When teacher requirements name research directions, frame the hot topics around those directions while keeping the paper evidence as the factual basis.
 3.  For each topic, formulate a concise `topic_name` and `challenge`.
 4.  Group the paper titles under the most relevant `hot_topics` they belong to. A paper can be listed under multiple topics if it's relevant.
 5.  For `related_papers`, you MUST use exact paper titles from the provided context only. Do NOT invent, rewrite, or normalize titles.
@@ -187,7 +188,12 @@ Instructions:
         # 尝试使用 Gemini (如果配置了)；失败或未配置时回退主 LLM
         try:
             synthesis_result = self._synthesize_with_gemini_first(
-                prompt, {"synthesis_context": synthesis_context}, parser=parser
+                prompt,
+                {
+                    "synthesis_context": synthesis_context,
+                    "requirements_block": self.requirements_block(),
+                },
+                parser=parser,
             )
         except Exception as e:
             print(f"    🔴 Critical Error: Main LLM synthesis also failed: {e}")
