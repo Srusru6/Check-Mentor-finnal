@@ -24,11 +24,13 @@
 """
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import os
 import re
 import shutil
+import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -48,6 +50,14 @@ DOI_RE = re.compile(r"\b10\.\d{4,9}/[-._;()/:A-Za-z0-9]+\b", re.IGNORECASE)
 ARXIV_NEW_RE = re.compile(r"arXiv[:\s]*(\d{4}\.\d{4,5}(?:v\d+)?)", re.IGNORECASE)
 ARXIV_OLD_RE = re.compile(
     r"arXiv[:\s]*([a-z-]+(?:\.[A-Z]{2})?/\d{7}(?:v\d+)?)", re.IGNORECASE
+)
+ARXIV_URL_RE = re.compile(
+    r"arxiv\.org/(?:abs|pdf)/(\d{4}\.\d{4,5}(?:v\d+)?|[a-z-]+(?:\.[A-Z]{2})?/\d{7}(?:v\d+)?)",
+    re.IGNORECASE,
+)
+NATURE_ARTICLE_RE = re.compile(
+    r"https?://(?:www\.)?nature\.com/articles/([A-Za-z0-9._-]+)",
+    re.IGNORECASE,
 )
 YEAR_RE = re.compile(r"\b(19\d{2}|20\d{2})\b")
 
@@ -77,6 +87,8 @@ class SourcePaper:
     inline_text: str | None = None
     metadata_hint: dict[str, Any] = field(default_factory=dict)
     origin: str = ""
+    # 解析后附加到正文前的上下文（如教师填写的论文重要性说明）
+    prefix_text: str = ""
 
     def label(self) -> str:
         if self.path is not None:
@@ -282,6 +294,316 @@ class MarkdownDirectoryAdapter:
         return papers
 
 
+# ---------------------------------------------------------------------------
+# 教师提交包（raw_data/submission-*.zip）
+# ---------------------------------------------------------------------------
+
+SUBMISSION_FILENAME = "submission.json"
+
+
+def _zip_has_submission(path: Path) -> bool:
+    """ZIP 中是否包含 submission.json（不落盘）。"""
+    try:
+        with zipfile.ZipFile(path) as zf:
+            return any(Path(name).name == SUBMISSION_FILENAME for name in zf.namelist())
+    except Exception:
+        return False
+
+
+def _read_submission_json(path: Path) -> dict[str, Any] | None:
+    """读取 submission.json：支持目录、ZIP 或 JSON 文件本身。"""
+    try:
+        if path.is_dir():
+            file = path / SUBMISSION_FILENAME
+            if not file.is_file():
+                return None
+            return json.loads(file.read_text(encoding="utf-8-sig"))
+        if path.suffix.lower() == ".zip":
+            with zipfile.ZipFile(path) as zf:
+                members = [
+                    name for name in zf.namelist()
+                    if Path(name).name == SUBMISSION_FILENAME and not name.endswith("/")
+                ]
+                if not members:
+                    return None
+                member = min(members, key=lambda name: name.count("/"))
+                return json.loads(zf.read(member).decode("utf-8-sig"))
+        if path.name == SUBMISSION_FILENAME:
+            return json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return None
+    return None
+
+
+def _find_submission_sources(path: Path) -> list[Path]:
+    """返回提交根：包含 submission.json 的目录，或含该文件的 ZIP。"""
+    if path.is_file():
+        if path.suffix.lower() == ".zip":
+            return [path] if _zip_has_submission(path) else []
+        if path.name == SUBMISSION_FILENAME:
+            return [path.parent]
+        return []
+    if not path.is_dir():
+        return []
+    if (path / SUBMISSION_FILENAME).is_file():
+        return [path]
+
+    found: list[Path] = []
+    for zip_file in sorted(path.glob("*.zip")):
+        if _zip_has_submission(zip_file):
+            found.append(zip_file)
+    for submission_file in sorted(path.rglob(SUBMISSION_FILENAME)):
+        parent = submission_file.parent
+        if parent != path and parent not in found:
+            found.append(parent)
+    return found
+
+
+def _dedupe_submissions(items: list[Path]) -> list[Path]:
+    """按 receiptId 去重（同一提交的 ZIP 与解压目录只保留一个）。"""
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for item in items:
+        data = _read_submission_json(item)
+        key = ""
+        if isinstance(data, dict):
+            key = str(data.get("receiptId") or "")
+        key = key or str(item.resolve())
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(item)
+    return unique
+
+
+def _materialize_submission(path: Path) -> tuple[dict[str, Any] | None, Path]:
+    """返回 (submission 数据, 可访问 PDF 的根目录)。ZIP 会解压到临时目录。"""
+    if path.is_dir():
+        return _read_submission_json(path), path
+    if path.suffix.lower() == ".zip":
+        target = Path(tempfile.mkdtemp(prefix="cm_submission_"))
+        atexit.register(shutil.rmtree, target, ignore_errors=True)
+        try:
+            ZipAdapter._safe_extract(path, target)
+        except Exception:
+            return _read_submission_json(path), target
+        matches = sorted(target.rglob(SUBMISSION_FILENAME))
+        root = matches[0].parent if matches else target
+        return _read_submission_json(root), root
+    return _read_submission_json(path), path.parent
+
+
+def _submission_profile_text(data: dict[str, Any], limit: int = 4000) -> str:
+    """教师提交的课题组/研究方向自述。"""
+    chunks: list[str] = []
+    for section in data.get("sections") or []:
+        if not isinstance(section, dict):
+            continue
+        content = str(section.get("content") or "").strip()
+        if not content:
+            continue
+        title = str(section.get("title") or "").strip()
+        chunks.append((f"### {title}\n" if title else "") + content)
+    text = "\n\n".join(chunks).strip()
+    if not text and isinstance(data.get("fullDocument"), str):
+        text = data["fullDocument"].strip()
+    return text[:limit]
+
+
+def _build_publication_context(
+    pub: dict[str, Any],
+    teacher_name: str,
+    institute: str,
+    profile: str,
+) -> str:
+    """把一条 publication 记录转换为可供分析层读取的 Markdown 上下文。"""
+    title = str(pub.get("title") or "").strip() or "Untitled"
+    url = str(pub.get("url") or "").strip()
+    importance = str(pub.get("importance") or "").strip()
+    notes = str(pub.get("notes") or "").strip()
+
+    parts = [f"# {title}"]
+    if url:
+        parts.append(f"**Source URL:** {url}")
+    if importance:
+        parts.append("## Importance (provided by the teacher)\n" + importance)
+    if notes:
+        parts.append("## Notes\n" + notes)
+    if profile:
+        parts.append("## Research group context\n" + profile)
+    contact = " — ".join(part for part in (teacher_name, institute) if part)
+    if contact:
+        parts.append(f"**Submitted by:** {contact}")
+    return "\n\n".join(parts)
+
+
+def _resolve_submission_pdf(root: Path, raw: Any, used: set[Path]) -> Path | None:
+    """解析 publication.pdf 字段（相对提交根目录）。"""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    raw_path = Path(raw.strip())
+    if raw_path.is_absolute():
+        return None  # 不接受提交包中的绝对路径
+    candidates = [root / raw_path, root / "papers" / raw_path.name]
+    try:
+        root_resolved = root.resolve()
+    except Exception:
+        root_resolved = root
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+        except Exception:
+            continue
+        if (
+            resolved.is_file()
+            and resolved.suffix.lower() == ".pdf"
+            and resolved not in used
+            and resolved.is_relative_to(root_resolved)
+        ):
+            return resolved
+    return None
+
+
+def _match_submission_pdf(
+    papers_dir: Path,
+    title: str,
+    doi: str,
+    arxiv_id: str,
+    used: set[Path],
+) -> Path | None:
+    """在 papers/ 中按 DOI、arXiv ID 或标题关键词匹配 PDF。"""
+    if not papers_dir.is_dir():
+        return None
+    doi_slug = re.sub(r"[^0-9a-z]+", "", doi.lower())
+    arxiv_slug = re.sub(r"[^0-9a-z]+", "", arxiv_id.lower())
+    title_words = [
+        word
+        for word in re.sub(r"[^0-9a-z]+", " ", title.lower()).split()
+        if len(word) > 3
+    ][:6]
+
+    for pdf in sorted(papers_dir.rglob("*.pdf")):
+        if pdf in used:
+            continue
+        name_slug = re.sub(r"[^0-9a-z]+", "", pdf.name.lower())
+        if doi_slug and doi_slug in name_slug:
+            return pdf
+        if arxiv_slug and arxiv_slug in name_slug:
+            return pdf
+        if title_words and all(word in name_slug for word in title_words):
+            return pdf
+    return None
+
+
+def _papers_from_submission(
+    data: dict[str, Any],
+    root: Path,
+    origin: str,
+) -> list[SourcePaper]:
+    teacher = data.get("teacher") or {}
+    teacher_name = str(teacher.get("name") or "").strip()
+    institute = str(teacher.get("institute") or "").strip()
+    profile = _submission_profile_text(data)
+    papers_dir = root / "papers"
+
+    papers: list[SourcePaper] = []
+    used_pdfs: set[Path] = set()
+    for pub in data.get("publications") or []:
+        if not isinstance(pub, dict):
+            continue
+        title = str(pub.get("title") or "").strip()
+        url = str(pub.get("url") or "").strip()
+        doi = str(pub.get("doi") or "").strip() or extract_doi(url)
+        arxiv_id = str(pub.get("arxiv_id") or "").strip() or extract_arxiv_id(url)
+        hint: dict[str, Any] = {"title": title, "is_core_journal": True}
+        if doi:
+            hint["doi"] = doi
+        if arxiv_id:
+            hint["arxiv_id"] = arxiv_id
+
+        context = _build_publication_context(pub, teacher_name, institute, profile)
+        pdf = _resolve_submission_pdf(root, pub.get("pdf"), used_pdfs)
+        if pdf is None:
+            pdf = _match_submission_pdf(papers_dir, title, doi, arxiv_id, used_pdfs)
+
+        if pdf is not None:
+            used_pdfs.add(pdf)
+            papers.append(
+                SourcePaper(
+                    path=pdf,
+                    role="main",
+                    prefix_text=context,
+                    metadata_hint=hint,
+                    origin=origin,
+                )
+            )
+        else:
+            papers.append(
+                SourcePaper(
+                    path=None,
+                    role="main",
+                    inline_text=context,
+                    metadata_hint=hint,
+                    origin=origin,
+                )
+            )
+
+    # papers/ 中未被 publications 引用的 PDF 也作为代表作处理
+    if papers_dir.is_dir():
+        for pdf in sorted(papers_dir.rglob("*.pdf")):
+            if pdf in used_pdfs:
+                continue
+            papers.append(SourcePaper(path=pdf, role="main", origin=origin))
+    return papers
+
+
+class SubmissionAdapter:
+    """教师提交包适配器：``raw_data`` 中的 ZIP / 目录，核心是 submission.json。
+
+    支持的结构::
+
+        raw_data/submission-<receipt>.zip
+            <receipt>/submission.json
+            <receipt>/papers/*.pdf       # 可选
+            <receipt>/summary.md
+
+        raw_data/<receipt>/submission.json
+    """
+
+    name = "submission-bundle"
+
+    def can_handle(self, path: Path) -> bool:
+        return bool(_find_submission_sources(path))
+
+    def discover(self, path: Path) -> list[SourcePaper]:
+        roots = _dedupe_submissions(_find_submission_sources(path))
+        if not roots:
+            return []
+        if len(roots) > 1:
+            listing = "\n".join(f"  - {root}" for root in roots)
+            raise ValueError(
+                "发现多个教师提交，请指定其中一个提交文件或目录：\n" + listing
+            )
+        data, materialized_root = _materialize_submission(roots[0])
+        if not isinstance(data, dict):
+            raise ValueError(f"无法读取提交文件: {roots[0]}")
+        return _papers_from_submission(data, materialized_root, origin=str(path))
+
+
+def discover_submission_teacher(input_path: str | Path) -> str | None:
+    """从提交包中读取教师姓名（用于自动推导报告对象）。"""
+    path = Path(input_path).expanduser()
+    roots = _dedupe_submissions(_find_submission_sources(path))
+    if len(roots) != 1:
+        return None
+    data = _read_submission_json(roots[0])
+    if not isinstance(data, dict):
+        return None
+    teacher = data.get("teacher") or {}
+    name = str(teacher.get("name") or "").strip()
+    return name or None
+
+
 class ManifestAdapter:
     """清单 JSON 适配器（便于后续接入任意导出格式）。
 
@@ -337,6 +659,7 @@ class ManifestAdapter:
 
 register_adapter(PdfFileAdapter())
 register_adapter(TextFileAdapter())
+register_adapter(SubmissionAdapter())
 register_adapter(ManifestAdapter())
 register_adapter(ZipAdapter())
 register_adapter(PdfDirectoryAdapter())
@@ -358,15 +681,23 @@ def sanitize_stem(value: str, fallback: str = "paper") -> str:
 
 
 def extract_doi(text: str) -> str:
-    """从文本中提取第一个 DOI（去掉常见尾随标点）。"""
+    """从文本或 URL 中提取第一个 DOI（去掉常见尾随标点）。"""
     match = DOI_RE.search(text or "")
-    if not match:
-        return ""
-    return match.group(0).rstrip(".,;)]}")
+    if match:
+        return match.group(0).rstrip(".,;)]}")
+    # 出版社文章页 URL：Nature 的 DOI 为 10.1038/<article-id>
+    nature = NATURE_ARTICLE_RE.search(text or "")
+    if nature:
+        return f"10.1038/{nature.group(1)}"
+    return ""
 
 
 def extract_arxiv_id(text: str) -> str:
-    match = ARXIV_NEW_RE.search(text or "") or ARXIV_OLD_RE.search(text or "")
+    match = (
+        ARXIV_NEW_RE.search(text or "")
+        or ARXIV_OLD_RE.search(text or "")
+        or ARXIV_URL_RE.search(text or "")
+    )
     return match.group(1) if match else ""
 
 
@@ -788,6 +1119,14 @@ class IngestionPipeline:
                 results[digest] = text
         return results
 
+    @staticmethod
+    def _apply_prefix(source: SourcePaper, text: str) -> str:
+        """把教师填写的说明（prefix_text）附到解析正文之前。"""
+        prefix = (source.prefix_text or "").strip()
+        if not prefix or not text.strip() or text.startswith(prefix):
+            return text
+        return f"{prefix}\n\n---\n\n{text}"
+
     # -- 主流程 -----------------------------------------------------------
     def run(self, input_path: str | Path) -> dict[str, Any]:
         sources = resolve_sources(input_path)
@@ -805,6 +1144,8 @@ class IngestionPipeline:
 
         for source in sources:
             text, converter, digest = self._load_markdown(source)
+            if converter != "mineru-pending":
+                text = self._apply_prefix(source, text)
             if digest in seen_hashes:
                 print(f"  - 跳过重复内容: {source.label()}")
                 continue
@@ -817,11 +1158,14 @@ class IngestionPipeline:
         refreshed: list[tuple[SourcePaper, str, str, str]] = []
         for source, text, converter, digest in prepared:
             if digest in mineru_results:
-                refreshed.append((source, mineru_results[digest], "mineru", digest))
+                refreshed.append(
+                    (source, self._apply_prefix(source, mineru_results[digest]), "mineru", digest)
+                )
                 continue
             if converter in ("mineru-pending", "pymupdf-lowtext") and len(text.strip()) < MIN_USABLE_CHARS:
                 # MinerU 不可用或失败时，回到本地解析，避免写出空文档
                 text, converter = self._local_fallback(source, text)
+                text = self._apply_prefix(source, text)
             refreshed.append((source, text, converter, digest))
         usable: list[tuple[SourcePaper, str, str, str]] = []
         for item in refreshed:

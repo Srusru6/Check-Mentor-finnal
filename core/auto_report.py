@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from . import config
-from .ingestion import IngestionPipeline
+from .ingestion import IngestionPipeline, discover_submission_teacher
 
 
 def _safe_stdio() -> None:
@@ -86,7 +86,11 @@ def run_pdf_report(
         raise FileNotFoundError(f"输入路径不存在: {input_path}")
 
     auto_teacher = teacher is None
-    teacher = teacher or _derive_teacher(input_path)
+    teacher = (
+        teacher
+        or discover_submission_teacher(input_path)
+        or _derive_teacher(input_path)
+    )
     if auto_teacher and re.match(r"^10[._]", teacher):
         print("[WARN] 无法从输入推断教师姓名（看起来像 DOI），建议显式传入 --teacher")
     print(f"\n{'=' * 70}\n📄 自动化报告: {teacher}\n{'=' * 70}")

@@ -156,6 +156,7 @@ Existing manually curated Markdown files are preserved unless `--force` is used.
 | Directory of `.md` / `.txt` | Used directly as paper text, no PDF parsing |
 | `.zip` | Extracted to a temporary directory, then handled as a directory |
 | `.json` manifest | See the three accepted shapes below |
+| `raw_data/` submission | `.zip` or directory containing `submission.json` (see below) |
 
 Manifest shapes:
 
@@ -170,6 +171,34 @@ Manifest shapes:
 ```json
 ["a.pdf", "b.pdf"]
 ```
+
+### Teacher Submission Bundles (`raw_data/`)
+
+Submissions dropped into `raw_data/` use the following structure:
+
+```
+raw_data/
+└── submission-CM-20261201-F5E06622.zip
+    └── CM-20261201-F5E06622/
+        ├── submission.json   # teacher info, publications, research description
+        ├── papers/           # optional PDFs, matched to publications
+        └── summary.md
+```
+
+```bash
+# A single submission ZIP
+python main.py pdf --input "raw_data/submission-CM-20261201-F5E06622.zip"
+
+# The raw_data folder itself (works when it contains exactly one submission)
+python main.py pdf --input "raw_data"
+```
+
+The teacher name is read from `submission.json` automatically. For publications
+without a PDF, the title, source URL, and the teacher's importance statement are
+used as the paper content; DOI / arXiv IDs are extracted from the URLs. If
+`papers/` contains PDFs, they are matched to publications by DOI, arXiv ID, or
+title. Passing a folder with multiple submissions requires selecting one
+explicitly.
 
 ### Adding a New Input Format
 
@@ -266,8 +295,8 @@ Check-Mentor-finnal/
 └── .env.example
 ```
 
-Runtime directories (`data/`, `state/`, `logs/`, `output/`, `cache/`, `temple/`)
-are created on demand and git-ignored.
+Runtime and user-data directories (`data/`, `state/`, `logs/`, `output/`,
+`cache/`, `raw_data/`, `temple/`) are created on demand and git-ignored.
 
 ## Testing
 

@@ -144,6 +144,7 @@ python main.py pdf --input "papers/scans" --teacher "张三" --use-mineru auto
 | `.md` / `.txt` 目录 | 直接作为论文文本使用，不再解析 PDF |
 | `.zip` | 解压到临时目录后按目录处理 |
 | `.json` 清单 | 支持下文三种结构 |
+| `raw_data/` 提交包 | 含 `submission.json` 的 ZIP 或目录（见下文） |
 
 清单结构：
 
@@ -158,6 +159,31 @@ python main.py pdf --input "papers/scans" --teacher "张三" --use-mineru auto
 ```json
 ["a.pdf", "b.pdf"]
 ```
+
+### 教师提交包（`raw_data/`）
+
+放入 `raw_data/` 的提交包结构如下：
+
+```
+raw_data/
+└── submission-CM-20261201-F5E06622.zip
+    └── CM-20261201-F5E06622/
+        ├── submission.json   # 教师信息、论文列表、研究方向自述
+        ├── papers/           # 可选 PDF，自动与论文条目匹配
+        └── summary.md
+```
+
+```bash
+# 直接处理单个提交 ZIP
+python main.py pdf --input "raw_data/submission-CM-20261201-F5E06622.zip"
+
+# 直接传入 raw_data 目录（目录中只有一份提交时）
+python main.py pdf --input "raw_data"
+```
+
+教师姓名会自动从 `submission.json` 读取。没有 PDF 的论文使用标题、来源链接和教师填写的
+重要性说明作为分析内容，并从链接中提取 DOI / arXiv ID；`papers/` 中的 PDF 会按
+DOI、arXiv ID 或标题自动匹配。目录中存在多份提交时，需要显式指定其中一份。
 
 ### 扩展新输入格式
 
@@ -253,8 +279,8 @@ Check-Mentor-finnal/
 └── .env.example
 ```
 
-运行期目录（`data/`、`state/`、`logs/`、`output/`、`cache/`、`temple/`）按需创建，
-均已被 git 忽略。
+运行期与用户数据目录（`data/`、`state/`、`logs/`、`output/`、`cache/`、
+`raw_data/`、`temple/`）按需创建，均已被 git 忽略。
 
 ## 测试
 

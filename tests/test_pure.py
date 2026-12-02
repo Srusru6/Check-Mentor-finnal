@@ -111,6 +111,13 @@ class TestPaperMetadata:
         legacy = PaperMetadata.from_dict({"publish_date": "2018-11-30"})
         assert (legacy.publish_year, legacy.publish_month) == (2018, 11)
 
+    def test_from_dict_accepts_year_and_year_month(self):
+        year_only = PaperMetadata.from_dict({"publish_date": "2020"})
+        assert (year_only.publish_year, year_only.publish_month) == (2020, None)
+
+        year_month = PaperMetadata.from_dict({"publish_date": "2024-03"})
+        assert (year_month.publish_year, year_month.publish_month) == (2024, 3)
+
 
 class TestExtractDoisFromMarkdown:
     def test_extracts_and_deduplicates_dois_case_insensitively(self):

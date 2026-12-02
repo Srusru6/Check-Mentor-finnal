@@ -47,6 +47,7 @@ chroma_db/
 # ---------------------------------------------------------------------------
 # User inputs and personal data (never publish)
 # ---------------------------------------------------------------------------
+raw_data/
 temple/
 mnote.txt
 auto_doi_gain/atmosphere/results.txt

@@ -93,14 +93,13 @@ class PaperMetadata:
         if "published" in data and isinstance(data["published"], dict):
             publish_year = data["published"].get("year")
             publish_month = data["published"].get("month")
-        # 兼容旧格式：publish_date 字符串
+        # 兼容旧格式：publish_date 字符串（YYYY-MM-DD / YYYY-MM / YYYY）
         elif "publish_date" in data and isinstance(data["publish_date"], str):
-            try:
-                date = datetime.fromisoformat(data["publish_date"])
-                publish_year = date.year
-                publish_month = date.month
-            except (ValueError, AttributeError):
-                pass
+            match = re.match(r"^\s*(\d{4})(?:-(\d{1,2}))?", data["publish_date"])
+            if match:
+                publish_year = int(match.group(1))
+                if match.group(2):
+                    publish_month = int(match.group(2))
         
         return cls(
             doi=data.get("doi", ""),
