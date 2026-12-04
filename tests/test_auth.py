@@ -511,9 +511,12 @@ def test_reviewer_shared_password_restrictions_and_comments(tmp_path, monkeypatc
         index = client.get("/")
         assert index.status_code == 200
         assert 'data-reviewer="1"' in index.text
-        assert "审核入口" in index.text
-        assert "已登录：<b>reviewer</b>（审核员）" in index.text
+        assert 'href="/review"' in index.text
+        assert 'href="/upload"' not in index.text
+        assert "已登录：<b>reviewer</b>（只读审核员）" in index.text
 
+        assert client.get("/review").status_code == 200
+        assert client.get("/upload").status_code == 403
         assert client.get("/api/teachers").status_code == 200
         csrf = _session_csrf(client)
         # 审核员不能上传、生成或查看任务队列
@@ -535,7 +538,13 @@ def test_reviewer_shared_password_restrictions_and_comments(tmp_path, monkeypatc
         assert review.status_code == 200
         assert 'data-reviewer="1"' in review.text
         assert "审核意见（0）" in review.text
-        assert 'body[data-reviewer="1"] section.action{display:none}' in review.text
+        assert "阅读模式" in review.text
+        assert "编辑报告" not in review.text
+        assert client.get("/report/张三/edit").status_code == 403
+        assert client.get("/report/张三/versions").status_code == 403
+        assert client.get("/api/reports/张三/versions").status_code == 403
+        assert client.get("/admin/users").status_code == 403
+        assert client.get("/api/admin/users").status_code == 403
 
         # 允许下载 Markdown
         assert client.get("/report/张三/download").status_code == 200
@@ -561,6 +570,61 @@ def test_reviewer_shared_password_restrictions_and_comments(tmp_path, monkeypatc
         review = admin.get("/review/张三")
         assert review.status_code == 200
         assert "建议补充本科生项目说明。" in review.text
+
+
+def test_editor_account_can_open_editor_but_not_admin(tmp_path):
+    _seed_review_teacher(tmp_path, "张三")
+    store = _store(tmp_path)
+    store.create_user(
+        "editor1", "long-enough-password", can_edit=True
+    )
+    app = webapp.create_app(tmp_path)
+
+    with TestClient(app) as client:
+        assert _login(client, "editor1", "long-enough-password").status_code == 303
+        page = client.get("/report/张三/edit")
+        assert page.status_code == 200
+        assert "保存新版本" in page.text
+        assert client.get("/admin/users").status_code == 403
+        assert client.get("/api/admin/users").status_code == 403
+        assert client.get("/upload").status_code == 403
+        assert client.get("/api/analyze", headers={"X-CSRF-Token": ""}).status_code in (403, 405)
+
+        csrf = _session_csrf(client)
+        assert client.post(
+            "/api/analyze", headers={"X-CSRF-Token": csrf}
+        ).status_code == 403
+        saved = client.post(
+            "/api/reports/张三/versions",
+            json={
+                "content": "# 新报告\n\n## 一、核心研究贡献\n\n编辑后的正文。\n",
+                "message": "编辑测试",
+                "base_version": 1,
+            },
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert saved.status_code == 201
+        assert saved.json()["author"] == "editor1"
+
+
+def test_editor_account_can_edit_flag_persists(tmp_path):
+    store = _store(tmp_path)
+    user = store.create_user(
+        "editor1", "long-enough-password", can_edit=True
+    )
+    assert user.can_edit is True
+    assert user.review_only is False
+
+    result = store.authenticate("editor1", "long-enough-password")
+    assert result.ok is True
+    assert result.user is not None and result.user.can_edit is True
+
+    token = store.create_session(result.user)
+    session = store.get_session(token)
+    assert session is not None and session.user.can_edit is True
+    users = store.list_users()
+    item = next(item for item in users if item["username"] == "editor1")
+    assert item["can_edit"] is True
 
 
 def test_reviewer_account_sync_updates_password_and_rejects_short(tmp_path):
@@ -638,7 +702,7 @@ def test_teacher_status_only_admin_can_change(tmp_path):
             client.get("/api/teachers").json()["teachers"][0]["approved"]
             is True
         )
-        page = client.get("/")
+        page = client.get("/review")
         assert "<th>状态</th>" in page.text
         assert 'data-admin="1"' in page.text
 

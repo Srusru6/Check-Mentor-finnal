@@ -7,6 +7,7 @@ from core.title_repair import (
     is_weak_title,
     normalize_title_text,
     repair_metadata_titles,
+    repair_submission_snapshot_titles,
 )
 
 
@@ -26,6 +27,8 @@ def test_is_weak_title_detects_identifiers_and_journals():
         "Article",
         "Nature Communications",
         "Physical Review Letters",
+        "Science Journals — AAAS",
+        "Nat. Mater.-s41563-026-02750-z",
     ):
         assert is_weak_title(value), value
 
@@ -184,3 +187,81 @@ Authors
     assert log["hot_topics"][0]["related_papers"] == [
         "Real Paper Title from the Article"
     ]
+
+
+def test_repair_submission_snapshot_titles_uses_doi_metadata(tmp_path):
+    data_root = tmp_path / "data" / "测试老师"
+    _write_json(
+        data_root / "metadata_items.json",
+        {
+            "10_1126_science_adg8715.md": {
+                "title": "Developing a platform for linear mechanical quantum computing",
+                "doi": "10.1126/science.adg8715",
+            }
+        },
+    )
+    _write_json(
+        data_root / "submission_snapshot.json",
+        {
+            "teacher": "测试老师",
+            "publications": [
+                {
+                    "title": "science.adg8715",
+                    "doi": "10.1126/science.adg8715",
+                }
+            ],
+        },
+    )
+
+    changed = repair_submission_snapshot_titles(data_root)
+
+    assert changed == 1
+    snapshot = json.loads(
+        (data_root / "submission_snapshot.json").read_text(encoding="utf-8")
+    )
+    assert snapshot["publications"][0]["title"] == (
+        "Developing a platform for linear mechanical quantum computing"
+    )
+
+
+def test_repair_submission_snapshot_titles_uses_pdf_source(tmp_path):
+    data_root = tmp_path / "data" / "测试老师"
+    _write_json(
+        data_root / "metadata_items.json",
+        {
+            "10_1000_example.md": {
+                "title": "Real Title from Crossref",
+                "doi": "10.1000/example",
+            }
+        },
+    )
+    _write_json(
+        data_root / "ingestion_manifest.json",
+        {
+            "papers": [
+                {
+                    "stem": "10_1000_example",
+                    "source": "/tmp/upload/papers/01-paper85.pdf",
+                }
+            ]
+        },
+    )
+    _write_json(
+        data_root / "submission_snapshot.json",
+        {
+            "teacher": "测试老师",
+            "publications": [
+                {"title": "paper85", "pdf": "papers/01-paper85.pdf"}
+            ],
+        },
+    )
+
+    changed = repair_submission_snapshot_titles(data_root)
+
+    assert changed == 1
+    snapshot = json.loads(
+        (data_root / "submission_snapshot.json").read_text(encoding="utf-8")
+    )
+    pub = snapshot["publications"][0]
+    assert pub["title"] == "Real Title from Crossref"
+    assert pub["doi"] == "10.1000/example"

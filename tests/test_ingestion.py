@@ -7,6 +7,7 @@ from core.ingestion import (
     IngestionPipeline,
     PdfDirectoryAdapter,
     ZipAdapter,
+    _normalize_publication,
     extract_arxiv_id,
     extract_doi,
     resolve_sources,
@@ -136,3 +137,16 @@ class TestSmartTruncate:
         assert "Introduction" in result
         assert "Conclusion" in result
         assert "D" in result
+
+
+def test_normalize_publication_keeps_nested_pdf_stored_name():
+    pub = _normalize_publication(
+        {
+            "title": "20",
+            "pdf": {
+                "originalName": "20.pdf",
+                "storedName": "papers/01-20.pdf",
+            },
+        }
+    )
+    assert pub["pdf"] == "papers/01-20.pdf"

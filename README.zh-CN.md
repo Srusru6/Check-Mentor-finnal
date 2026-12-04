@@ -5,6 +5,8 @@
 Check-Mentor 接受教授论文的 PDF（单文件、目录、ZIP 或 JSON 清单），将其解析为结构化
 Markdown，通过 Crossref / arXiv 补全元数据，运行两条 LLM 分析工作流，并输出目标语言的报告。
 
+**开源地址：<https://github.com/Srusru6/Check-Mentor-finnal>**
+
 [English](README.md)
 
 ---
@@ -142,6 +144,7 @@ LLM_TEMPERATURE="0.3"
 | `WEB_RESEARCH_TIMEOUT` | 否 | `12` | 单次请求超时（秒） |
 | `HOMEPAGE_LLM` | 否 | `1` | 设为 `0` 时主页只使用规则回退内容（不调用模型） |
 | `HOMEPAGE_WEB` | 否 | `1` | 设为 `0` 时主页不使用公开网络证据 |
+| `CHECK_MENTOR_AUTO_HOMEPAGE` | 否 | `1` | 上传完成报告后自动生成最新版个人主页；`0` 改为手动生成 |
 | `OPENALEX_MAILTO` | 否 | — | OpenAlex polite pool 联系邮箱 |
 | `OPENALEX_API_KEY` | 否 | — | 可选的 OpenAlex API Key（更高配额） |
 | `TAVILY_API_KEY` | 否 | — | 可选的通用网页搜索服务 |
@@ -248,8 +251,10 @@ python main.py homepage --all --refresh
 “官方报告”区块中只读嵌入报告全文；该区块不参与 AI 生成，报告更新后重建
 主页即可同步。没有可用模型时会基于同一批原始材料进行确定性回退；
 `--no-ai` 强制使用回退内容，`--no-include-web` 关闭公开网络信息，
-`--refresh` 忽略缓存重新生成。Web 界面在 `/home/<teacher>` 提供主页，
-入口页已改为主页画廊，并为每个教师提供“生成主页 / 重建主页”。
+`--refresh` 忽略缓存重新生成。Web 界面在 `/home/<teacher>` 提供主页；
+首页画廊按院系浏览，上传与审核分别位于 `/upload` 和 `/review`。新上传任务
+在报告完成后会自动生成最新版主页（`CHECK_MENTOR_AUTO_HOMEPAGE=0` 可关闭），
+也可在审核页手动点击“生成主页 / 重建主页”。
 
 ### 可视化 Dashboard
 
@@ -385,9 +390,22 @@ python main.py pdf --input "raw_data" --all
 作者姓名或 DOI，也绝对不生成本科生项目推荐。研究内容通过 `[^n]` 上标引用标注，
 点击后跳到文末；论文标题、期刊、年份与 DOI 链接只出现在由确定性代码生成的参考
 文献表中。官方报告明确禁止评价教师本人：只陈述研究主题、方法与有据可查的结果，
-删除赞扬、排名、声望等评价性语句，也不推断教师性别或使用带性别的代词。更温暖、
+删除赞扬、排名、声望等评价性语句，也不推断教师性别或使用带性别的代词。
+
+“教授寄语”不经过模型改写，由确定性代码直接复制教师提交的原文；如果教师没有
+提交寄语则省略该节。报告末尾还会附上教师提交原文，并自动剔除“导师备注”等内部
+维护信息。更温暖、
 可含公开网络信息的介绍放在非官方主页中，并始终标注为非官方版本。设置 `REPORT_OFFICIAL=0` 可恢复含网络章节的风格；单次运行可用
 `--include-web-research` / `--no-include-web-research` 覆盖。
+
+### 审核账号、报告编辑与版本历史
+
+- 管理员在 `/admin/users` 创建多个**审核编辑**账号。每个账号独立登录；管理员可禁用、重置密码或删除账号。也可用 CLI：`python -m core.auth add-user <用户名> --editor`。
+- `/review/<teacher>` 现在是**阅读模式**：只能查看现有报告与提交对比、发表审核意见，不能直接生成、修改或覆盖报告；修改统一在 `/report/<teacher>/edit` 进行。
+- 审核编辑和管理员可从阅读页进入 `/report/<teacher>/edit`，用 Markdown 工具栏和实时预览直接修改报告；保存时作者由会话强制写入，不接受客户端伪造。
+- 每次保存都会在 `/report/<teacher>/versions` 留下新版本；支持查看、对比和恢复旧版本，恢复也会生成新版本，旧历史永不删除。
+- 编辑器右侧是常驻的“AI 协同修改”对话栏：把当前报告与教师的 Skill 材料（提交说明、论文摘录、分析日志、发表记录）一起交给模型，支持多轮修改要求，生成完整修改稿和差异；采用后再由人工保存为版本。
+- `/api/teachers/<teacher>/skill` 可下载该教师的 Skill ZIP：包含 `SKILL.md`、提交原文、报告、论文 Markdown、分析日志、发表记录和 `manifest.json`，便于后续 Agent 使用或二次开发。
 
 ### 提示词与输出语言
 
@@ -592,36 +610,40 @@ python server.py
 |---|---|
 | `GET /login`、`POST /login` | 登录页 / 提交账号密码与可选 TOTP |
 | `POST /logout` | 撤销当前会话（CSRF 保护） |
-| `GET /` | 导师主页画廊（Dashboard 式首页）+ 上传 / 队列界面 |
+| `GET /` | 导师主页画廊（按院系分组、搜索与筛选） |
+| `GET /upload` | 上传生成页：提交表单、处理流程说明与处理队列 |
+| `GET /review` | 审核工作台：待审核修改与教师审核列表 |
 | `GET /healthz` | 健康检查（公开） |
 | `GET /api/teachers` | 教师列表（通过状态、主页 / 报告 / Dashboard 状态） |
 | `POST /api/teachers/{teacher}/homepage` | 使用已有 `data/<teacher>` 排队生成非官方主页 |
 | `POST /api/homepages/rebuild` | 管理员：为所有已有教师批量重建主页 |
 | `POST /api/teachers/{teacher}/status` | 管理员设置教师画像是否通过（`approved`） |
 | `DELETE /api/teachers/{teacher}` | 管理员删除教师画像及其数据、报告、Dashboard、审核记录与任务记录（请求体 `{"confirm": "<教师姓名>"}`） |
-| `POST /api/analyze` | 多文件上传（`files`、`teacher`、`test_mode`、`language`、`use_mineru`）→ 单个任务 |
-| `POST /api/analyze/batch` | 批量上传：每个文件作为独立提交分别入队（仅单文件时可指定 `teacher`） |
+| `POST /api/analyze` | 多文件上传（`files`、`teacher`、`test_mode`、`language`、`use_mineru`）→ 单个任务；完成后自动生成最新版主页 |
+| `POST /api/analyze/batch` | 批量上传：每个文件作为独立提交分别入队（仅单文件时可指定 `teacher`）；每份完成后自动生成主页 |
 | `GET /api/queue` | 队列快照：运行中任务、按位置排序的排队任务、最近完成 |
 | `GET /api/jobs/{id}` | 任务状态、排队位置、论文数量、产物链接 |
 | `POST /api/teachers/{teacher}/generate` | 使用已有 `data/<teacher>` 一键重新生成（无需重传） |
-| `GET /review/{teacher}` | 提交内容 × 生成报告审核对比，含一键生成与修改建议 |
+| `GET /review/{teacher}` | 只读的提交内容 × 生成报告对比，可提交审核意见 |
 | `POST /api/reviews/{teacher}/comments` | 提交审核意见（所有登录用户可见） |
-| `POST /api/reviews/{teacher}/changes` | 审核员提交报告修改建议（追加 / 替换原文） |
-| `GET /api/reviews/changes` | 管理员查看全部修改建议（默认待审核） |
-| `POST /api/reviews/changes/{id}/apply` | 管理员通过并应用修改（写入报告，自动备份） |
-| `POST /api/reviews/changes/{id}/reject` | 管理员拒绝修改建议（报告不变） |
 | `GET /api/reviews/{teacher}/files` | 审核员 / 管理员查看教师入库文件、任务记录与保留的上传文件 |
 | `GET /api/reviews/{teacher}/files/download` | 下载 / 查看上述文件（`scope=data` 或 `scope=upload` + `job`） |
 | `GET /home/{teacher}` | 非官方 AI 个人主页（缺失时规则回退生成） |
 | `GET /dashboard/{teacher}` | 自包含可视化数据看板（缺失时按需生成） |
-| `GET /report/{teacher}` | 渲染后的官方报告页面 |
+| `GET /report/{teacher}` | 渲染后的官方报告页面（阅读模式） |
+| `GET /report/{teacher}/edit` | 审核编辑 / 管理员：Markdown 报告编辑器 |
+| `GET /report/{teacher}/versions` | 审核编辑 / 管理员：版本历史、差异与恢复 |
 | `GET /report/{teacher}/download` | 下载 Markdown 原文 |
+| `GET /api/teachers/{teacher}/skill` | 下载教师 Skill ZIP |
+| `GET /admin/users` | 管理员：审核账号管理 |
+| `GET/POST /api/reports/{teacher}/versions` | 版本列表 / 保存新版本（强制署名） |
+| `POST /api/reports/{teacher}/ai-edit` | 使用教师 Skill 上下文进行 AI 协同修改 |
 
 运行特性：
 
 - **删除教师画像**：管理员在教师列表点击“删除”并输入教师姓名确认后，会清理
   `data/<teacher>`、个人主页 / 报告 / Dashboard / 运行摘要、日志与分析缓存、
-  审核意见、修改建议、通过状态、任务记录和保留的上传文件。有排队或运行中任务时
+  审核意见、报告版本、通过状态、任务记录和保留的上传文件。有排队或运行中任务时
   拒绝删除。
 - **主页生成**是独立的任务类型（`homepage`）：可以为其他教师同时生成报告，但同一
   教师不能同时有多个任务。首页的教师卡片画廊展示主页状态，管理员还可使用“重建全部
@@ -640,7 +662,8 @@ python server.py
   或在反向代理层再加一层访问白名单。
 - 设置 `CHECK_MENTOR_REVIEWER_PASSWORD` 后，登录页会出现“审核人员登录”入口：
   审核员共用一个简单密码，只能查看报告、Dashboard、提交对比，可下载 Markdown，
-  并可在对比页提交审核意见与**报告修改建议**；不能上传、生成或访问任务 API。
+  并可在对比页提交审核意见；共享审核账号为只读，不能修改报告。报告编辑与
+  版本历史仅对审核编辑 / 管理员开放。审核员不能上传、生成或访问任务 API。
   修改密码会自动更新共享账号并撤销审核员的旧会话。
 - **教师通过状态**：每位教师在“已有教师画像”列表中显示“已通过 / 未通过”标记
   （默认未通过），记录更新人与更新时间；只有管理员可以点击“标记通过 /
@@ -651,18 +674,20 @@ python server.py
   历史任务记录（上传分析 / 重新生成、状态、时间、批次、错误），以及保留的
   原始上传文件。原始文件保留由 `CHECK_MENTOR_KEEP_UPLOADS=1` 控制；
   未开启时仅能看到入库后的文件，历史已清理的上传无法恢复。
-- **修改建议审核**：修改建议支持“追加到报告末尾”和“替换报告原文”两种方式。
-  审核员的建议进入待审核列表（首页对管理员可见），只有管理员点击
-  “通过并应用”后才会写入 `output/<teacher>_final_report.md`；替换模式要求
-  原文片段唯一匹配，应用前自动把原报告备份到
-  `<workspace>/runtime/reviews/backups/`。拒绝的修改不会改动报告。
+- **报告编辑与版本历史**：审核编辑和管理员直接在 `/report/<teacher>/edit`
+  中修改报告；每次保存都会在 `<workspace>/runtime/reports/versions.db` 追加
+  新版本，支持查看、对比和恢复，历史永不删除。审核页本身只读，仅接收审核
+  意见。旧的修改建议 API 保留用于兼容，但界面已不再展示。
 - 上传文件名会被清洗，教师名会做路径穿越校验，上传总量受
   `CHECK_MENTOR_MAX_UPLOAD_MB` 限制。
 - 产物写入工作区的 `output/`；Dashboard 缺失时首次访问自动生成。
 - 入库时会保存 `data/<teacher>/submission_snapshot.json`，记录教师自述、
-  要求和论文重要性说明。审核页据此与报告逐条对照，标记可能遗漏的要求和论文；
-  覆盖比例按 DOI / 标题 / 关键词自动估计，仅作为人工复核提示。功能上线前的
-  历史数据没有快照时会退化为 `metadata_items.json` + 教师要求。
+  要求和论文重要性说明。提交包中的 Markdown 会先做分段清洗：删除提交模板、
+  “使用说明”和论文清单，保留个人简介、研究方向、导师寄语与招生要求；即使
+  导师寄语排在论文清单之后也不会被截掉。审核页突出展示教师自述和导师寄语，
+  逐条覆盖检查收进可展开明细，避免模板文字淹没教师原话。覆盖比例按 DOI /
+  标题 / 关键词自动估计，仅作为人工复核提示。功能上线前的历史数据没有快照时
+  会退化为 `metadata_items.json` + 教师要求。
 - “一键生成”直接复用已入库数据重新运行分析，不修改提交快照，也不需要重新上传。
 
 ### Docker
@@ -811,7 +836,7 @@ python -m pytest -q
 测试覆盖输入适配器、多种提交 schema 与 `summary.md` 兜底、标识符提取、去重、
 元数据处理、公开网络检索与完整发表记录（使用假 HTTP）、智能截断、批量运行、Dashboard 渲染、
 提交快照与报告覆盖审核、Web 服务路由/上传/任务/一键重生成、教师画像删除、
-批量上传与队列位置、审核修改建议的提交/应用/拒绝与备份，以及登录会话、CSRF、TOTP、
+批量上传与队列位置、报告版本历史与编辑、审核意见，以及登录会话、CSRF、TOTP、
 账号锁定/审计、Token 模式访问控制，还有使用模拟编排器的 PDF → 报告端到端
 流程；不会发起任何 API 调用。
 

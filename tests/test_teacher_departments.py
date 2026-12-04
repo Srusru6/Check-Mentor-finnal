@@ -4,7 +4,9 @@ from pathlib import Path
 from core.teacher_departments import (
     DEPARTMENTS_ENV,
     load_teacher_departments,
+    normalize_department,
     parse_teacher_departments,
+    resolve_teacher_department,
 )
 
 
@@ -49,3 +51,56 @@ def test_load_teacher_departments_env_override(tmp_path: Path, monkeypatch):
 
 def test_load_teacher_departments_missing_file_returns_empty(tmp_path: Path):
     assert load_teacher_departments(tmp_path) == {}
+
+
+def test_parse_teacher_departments_normalizes_aliases_and_skips_generic():
+    text = "甲老师\t北京大学\n乙老师\t理论所\n丙老师\t光学所\n"
+
+    mapping = parse_teacher_departments(text)
+
+    assert "甲老师" not in mapping
+    assert mapping["乙老师"] == "理论物理研究所"
+    assert mapping["丙老师"] == "现代光学研究所"
+
+
+def test_normalize_department_handles_aliases_and_english_institutions():
+    assert normalize_department("光学所") == "现代光学研究所"
+    assert normalize_department("北京大学理论物理研究所") == "理论物理研究所"
+    assert normalize_department("北京大学物理学院") == ""
+    assert normalize_department("Peking University") == ""
+    assert normalize_department("芝加哥大学") == ""
+    assert normalize_department(
+        "State Key Laboratory of Artificial Microstructure and Mesoscopic Physics"
+    ) == "人工微结构和介观物理国家重点实验室"
+
+
+def test_resolve_teacher_department_priority():
+    departments = {"李老师": "理论物理研究所"}
+
+    # 教师本人填写的单位优先于管理员对照表。
+    assert resolve_teacher_department(
+        "李老师", institute="光学所", departments=departments
+    ) == "现代光学研究所"
+    # 提交单位只是“北京大学”这类泛称时，回退到对照表。
+    assert resolve_teacher_department(
+        "李老师", institute="北京大学", departments=departments
+    ) == "理论物理研究所"
+    # 没有对照表时，尝试从公开档案的机构列表识别。
+    assert resolve_teacher_department(
+        "李老师",
+        institute="",
+        departments={},
+        affiliation="北京大学",
+        catalog_institutions=[
+            "Peking University",
+            "State Key Laboratory of Artificial Microstructure and Mesoscopic Physics",
+        ],
+    ) == "人工微结构和介观物理国家重点实验室"
+    # 字符串形式的机构列表不能被逐字符拆开。
+    assert resolve_teacher_department(
+        "李老师", catalog_institutions="光学所"
+    ) == "现代光学研究所"
+    # 完全无法识别时不制造假分组。
+    assert resolve_teacher_department(
+        "李老师", institute="", departments={}, affiliation="北京大学"
+    ) == ""

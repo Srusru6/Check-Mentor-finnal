@@ -7,6 +7,8 @@ manifest), parses them into clean Markdown, enriches the metadata through Crossr
 and arXiv, runs two LLM-powered analysis workflows, and writes a coherent report
 in your target language.
 
+**Open source: <https://github.com/Srusru6/Check-Mentor-finnal>**
+
 [中文说明](README.zh-CN.md)
 
 ---
@@ -165,6 +167,7 @@ that gateway's model identifiers.
 | `WEB_RESEARCH_TIMEOUT` | No | `12` | Per-request timeout (seconds) |
 | `HOMEPAGE_LLM` | No | `1` | Set `0` to force rule-based homepage content (no model) |
 | `HOMEPAGE_WEB` | No | `1` | Set `0` to omit public web evidence from the homepage |
+| `CHECK_MENTOR_AUTO_HOMEPAGE` | No | `1` | After an upload finishes its report, also build the latest homepage; `0` keeps it manual |
 | `OPENALEX_MAILTO` | No | — | Optional OpenAlex polite-pool email |
 | `OPENALEX_API_KEY` | No | — | Optional OpenAlex API key (higher quota) |
 | `TAVILY_API_KEY` | No | — | Optional general web search provider |
@@ -278,8 +281,11 @@ rebuilding the homepage picks up report updates. When no model is available,
 the homepage falls back to a deterministic profile built from the same raw
 materials. `--no-ai` forces that fallback, `--no-include-web` disables public
 web evidence, and `--refresh` regenerates cached AI content. The web UI
-exposes the same flow at `/home/<teacher>` and through
-“生成主页 / 重建主页” actions; the landing page is now a homepage gallery.
+exposes the same flow at `/home/<teacher>`; the landing page is a
+department-grouped gallery, while upload and review live at `/upload` and
+`/review`. New upload jobs build the latest homepage automatically after the
+report finishes (`CHECK_MENTOR_AUTO_HOMEPAGE=0` disables this); staff can
+also use the “生成主页 / 重建主页” actions on the review page.
 
 ### Visual Dashboard
 
@@ -431,11 +437,40 @@ deterministic reference table at the end is the only place where paper titles,
 venues, years, and DOI links appear. It explicitly forbids evaluating the
 teacher as a person: the official report describes research topics, methods, and
 documented results, and removes praise/ranking/prestige statements (and gendered
-pronoun assumptions). The unofficial homepage is the place for a warmer,
-AI-written introduction; it may include public web information and is always
-labelled as unofficial.
+pronoun assumptions).
+
+The “Message to Students” section is never model-rewritten: deterministic code
+copies the teacher's submitted text verbatim, and omits the section when no
+message was submitted. The report ends with an appendix containing the teacher's
+original submission, with internal maintainer notes such as “导师备注” removed.
+The unofficial homepage is the place for a warmer, AI-written introduction; it
+may include public web information and is always labelled as unofficial.
 Set `REPORT_OFFICIAL=0` to restore the web-enabled style; the per-run
 `--include-web-research` / `--no-include-web-research` flag overrides it.
+
+### Reviewer accounts, report editing, and version history
+
+- Admins create multiple **review editor** accounts at `/admin/users`. Each
+  account logs in independently; admins can disable accounts, reset passwords,
+  or delete them. The CLI is also available:
+  `python -m core.auth add-user <username> --editor`.
+- `/review/<teacher>` is now a **read-only review mode**: view the existing
+  report and submission comparison, leave review comments, and submit suggested
+  edits. It no longer regenerates or overwrites the report.
+- Review editors and admins can open `/report/<teacher>/edit` and edit the
+  Markdown directly with a formatting toolbar and live preview. The author is
+  forced from the authenticated session; clients cannot forge it.
+- Every save appends a new version visible at `/report/<teacher>/versions`.
+  Versions can be viewed, diffed, and restored; restoring also creates a new
+  version, so history is never deleted.
+- The editor's right sidebar hosts an always-on “AI co-edit” conversation. It
+  sends the current report together with the teacher's Skill materials
+  (submission text, paper excerpts, analysis logs, publication records) to the
+  model, supports multi-turn instructions, and returns a complete revision plus
+  a diff. Nothing is saved until a human applies and saves it.
+- `/api/teachers/<teacher>/skill` downloads a Skill ZIP containing `SKILL.md`,
+  the teacher's submitted text, report, paper Markdown, analysis logs,
+  publication records, and `manifest.json` for later Agent use or development.
 
 ### Prompt and Output Language
 
@@ -671,9 +706,9 @@ The built-in auth layer is designed for public deployments:
   only; it never grants HTML page access. Use `off` only for local development.
 - **Reviewer access**: setting `CHECK_MENTOR_REVIEWER_PASSWORD` adds a
   password-only reviewer login. All reviewers share the password and can only
-  view reports, dashboards, and submission comparisons, download Markdown,
-  submit review comments, and propose report changes (visible to all logged-in
-  users). Change proposals are applied only after an admin approves them. They
+  view reports, dashboards, and submission comparisons, download Markdown, and
+  submit review comments. Shared reviewer accounts are read-only: report edits
+  and version history are available only to review-editor/admin accounts. They
   cannot upload, regenerate, or access job APIs. Changing the password updates
   the shared account and revokes existing reviewer sessions.
 - **Teacher approval flag**: every teacher in the gallery shows an
@@ -696,37 +731,45 @@ The built-in auth layer is designed for public deployments:
 |---|---|
 | `GET /login`, `POST /login` | Login form / credential + optional TOTP submission |
 | `POST /logout` | Revoke the current session (CSRF-protected) |
-| `GET /` | Teacher homepage gallery (dashboard-style landing page) + upload/queue UI |
+| `GET /` | Teacher homepage gallery grouped by department, with search and filters |
+| `GET /upload` | Upload page: submission form, pipeline summary, and processing queue |
+| `GET /review` | Review workbench: pending edits and teacher review list |
 | `GET /healthz` | Liveness probe (public) |
 | `GET /api/teachers` | Teachers with approval flag, homepage/report/dashboard availability |
 | `POST /api/teachers/{teacher}/homepage` | Queue AI generation of the unofficial homepage from existing `data/<teacher>` |
 | `POST /api/homepages/rebuild` | Admin: queue homepage regeneration for every teacher under `data/` |
 | `POST /api/teachers/{teacher}/status` | Admin sets whether a teacher profile is approved (`approved`) |
 | `DELETE /api/teachers/{teacher}` | Admin deletes a teacher profile and its data, report, dashboard, review records, and jobs (body `{"confirm": "<teacher name>"}`) |
-| `POST /api/analyze` | Multipart upload (`files`, `teacher`, `test_mode`, `language`, `use_mineru`) → one job |
-| `POST /api/analyze/batch` | Batch upload: each file becomes an independent queued job (only single-file batches may set `teacher`) |
+| `POST /api/analyze` | Multipart upload (`files`, `teacher`, `test_mode`, `language`, `use_mineru`) → one job; builds the latest homepage when the report finishes |
+| `POST /api/analyze/batch` | Batch upload: each file becomes an independent queued job (only single-file batches may set `teacher`); each finished job builds its homepage |
 | `GET /api/queue` | Queue snapshot: running jobs, queued jobs with positions, recent completions |
 | `GET /api/jobs/{id}` | Job status, queue position, counts, artifact links |
 | `POST /api/teachers/{teacher}/generate` | One-click regeneration from existing `data/<teacher>` (no re-upload) |
-| `GET /review/{teacher}` | Submission × report review page with generate and change proposals |
+| `GET /review/{teacher}` | Read-only submission × report comparison with review comments |
 | `POST /api/reviews/{teacher}/comments` | Submit a review comment (visible to all logged-in users) |
-| `POST /api/reviews/{teacher}/changes` | Reviewer proposes a report change (append or replace) |
-| `GET /api/reviews/changes` | Admin lists all change proposals (pending by default) |
-| `POST /api/reviews/changes/{id}/apply` | Admin approves and applies a change (writes the report, keeps a backup) |
-| `POST /api/reviews/changes/{id}/reject` | Admin rejects a change (report unchanged) |
 | `GET /api/reviews/{teacher}/files` | Reviewers/admins list stored files, job records, and retained uploads |
 | `GET /api/reviews/{teacher}/files/download` | View/download a listed file (`scope=data` or `scope=upload` + `job`) |
 | `GET /home/{teacher}` | Unofficial AI homepage (rule-based fallback on first request) |
 | `GET /dashboard/{teacher}` | Self-contained visual data dashboard (generated on demand) |
-| `GET /report/{teacher}` | Rendered official Markdown report |
+| `GET /report/{teacher}` | Rendered official Markdown report (read-only) |
+| `GET /report/{teacher}/edit` | Review editor / admin: Markdown report editor |
+| `GET /report/{teacher}/versions` | Review editor / admin: version history, diff, and restore |
 | `GET /report/{teacher}/download` | Download the Markdown source |
+| `GET /api/teachers/{teacher}/skill` | Download the teacher Skill ZIP |
+| `GET /admin/users` | Admin: reviewer account management |
+| `GET/POST /api/reports/{teacher}/versions` | List versions / save a new version (forced author) |
+| `POST /api/reports/{teacher}/ai-edit` | AI co-edit using the teacher Skill context |
+
+> Legacy routes `/api/reviews/{teacher}/changes`, `/api/reviews/changes`, and
+> `/api/reviews/changes/{id}/apply|reject` remain for API compatibility, but
+> the review UI uses the versioned editor at `/report/{teacher}/edit`.
 
 Operational behavior:
 
 - **Deleting a teacher profile**: an admin clicks “Delete” in the teacher list
   and types the teacher name to confirm. This removes `data/<teacher>`, the
   homepage/report/dashboard/run summaries, logs, analysis caches, review
-  comments, change proposals, approval status, job records, and retained
+  comments, report versions, approval status, job records, and retained
   uploads. Deletion is rejected while a job for that teacher is queued or
   running.
 - **Homepage generation** is a separate queued job kind (`homepage`). It can run
@@ -748,23 +791,26 @@ Operational behavior:
 - All pages, reports, dashboards, review views, and job APIs are behind the same
   login; sharing a report means sharing a login or placing the service behind
   an additional proxy-level allowlist.
-- **Change proposals**: reviewers can propose an append-to-report or
-  replace-original-text change. Proposals appear in the admin's pending list
-  (also on the home page). Only an admin can approve and apply a change; the
-  report is backed up under `<workspace>/runtime/reviews/backups/` first.
-  Replace mode requires the original fragment to occur exactly once; rejected
-  changes never modify the report.
+- **Report editing**: review editors and admins edit reports directly in
+  `/report/<teacher>/edit`; every save appends a version under
+  `<workspace>/runtime/reports/versions.db`. The review page itself is
+  read-only and only accepts review comments. Legacy change-proposal API
+  routes remain for compatibility but are no longer exposed in the UI.
 - Upload file names are sanitized, teacher names are validated, and the total
   request size is capped by `CHECK_MENTOR_MAX_UPLOAD_MB`.
 - Generated artifacts live in `output/` under the workspace; the service creates
   missing dashboards on first request.
 - Ingestion stores `data/<teacher>/submission_snapshot.json` with the teacher's
-  profile, requirements, and per-paper importance notes. The review page compares
-  that snapshot with the generated report and flags potentially missing
-  requirements or papers. Coverage is estimated from DOI / title / keyword hits
-  and is meant as a human-review aid, not a semantic guarantee. Historical
-  workspaces without a snapshot fall back to `metadata_items.json` plus the
-  teacher requirements file.
+  profile, requirements, and per-paper importance notes. Submitted Markdown is
+  cleaned section by section before storage: template instructions, “usage”
+  callouts, and publication lists are removed, while the personal profile,
+  research directions, message to students, and admission requirements are kept.
+  A message placed after the publication table is preserved instead of being
+  truncated. The review page highlights the teacher's own description and message
+  and folds the per-item coverage checklist into an expandable list. Coverage is
+  estimated from DOI / title / keyword hits and is meant as a human-review aid,
+  not a semantic guarantee. Historical workspaces without a snapshot fall back to
+  `metadata_items.json` plus the teacher requirements file.
 - “Regenerate” reuses the ingested `data/<teacher>` directory, leaves the
   snapshot untouched, and does not require uploading the submission again.
 
@@ -917,7 +963,7 @@ research and the full publication catalog (with fake HTTP), smart truncation,
 batch runs, dashboard rendering,
 submission snapshots and report-coverage review, web-service
 routes/uploads/jobs/regeneration, teacher-profile deletion, batch uploads and queue positions,
-reviewer change proposals (apply/reject/backup), login/session/CSRF/TOTP/
+report version history and the review editor, login/session/CSRF/TOTP/
 lockout/audit and token-mode access control, and the end-to-end PDF → report
 wiring with a mocked orchestrator. No API calls are made.
 

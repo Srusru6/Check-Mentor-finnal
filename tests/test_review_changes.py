@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from core import auth
+from core.report_versions import ReportVersionStore
 from core.review_changes import ReviewChangeError, ReviewChangeStore
 
 pytest.importorskip("fastapi")
@@ -228,8 +229,9 @@ def test_reviewer_submits_change_admin_applies(tmp_path):
 
         review = client.get("/review/张三")
         assert review.status_code == 200
-        assert 'id="changes"' in review.text
-        assert "修改建议（0）" in review.text
+        # 旧修改建议界面已移除，修改统一走可编辑报告页。
+        assert 'id="changes"' not in review.text
+        assert "修改建议" not in review.text
 
         created = client.post(
             "/api/reviews/张三/changes",
@@ -259,13 +261,11 @@ def test_reviewer_submits_change_admin_applies(tmp_path):
         assert client.get("/api/reviews/changes").status_code == 403
 
         page = client.get("/review/张三")
-        assert "修改建议（1）" in page.text
-        assert "待审核" in page.text
-        assert "聚焦拓扑量子物态与低温输运。" in page.text
+        assert "修改建议" not in page.text
 
-        # 首页包含待审核修改区域，但审核员没有管理员操作权限
-        index = client.get("/")
-        assert "待审核修改" in index.text
+        # 阅读模式不再展示待审核修改区。
+        index = client.get("/review")
+        assert "待审核修改" not in index.text
         assert 'data-admin="0"' in index.text
 
         # 切换为管理员
@@ -290,10 +290,6 @@ def test_reviewer_submits_change_admin_applies(tmp_path):
         )
         assert "聚焦拓扑量子物态与低温输运。" in report
         assert "研究拓扑物态。" not in report
-
-        page = client.get("/review/张三")
-        assert "已应用" in page.text
-        assert "审核人：alice" in page.text
 
         # 已处理的修改不能重复应用
         again = client.post(
@@ -504,6 +500,8 @@ def test_reviewer_cannot_delete_teacher(tmp_path):
 
 def test_admin_can_delete_teacher_with_csrf(tmp_path):
     _seed_teacher(tmp_path, "张三")
+    versions = ReportVersionStore(tmp_path / "runtime" / "reports" / "versions.db")
+    versions.save("张三", "# 报告\n\n内容\n", author="editor")
     store = auth.AuthStore(tmp_path / "runtime" / "auth" / "auth.db")
     store.create_user("alice", PASSWORD, role="admin")
     app = webapp.create_app(tmp_path)
@@ -526,3 +524,4 @@ def test_admin_can_delete_teacher_with_csrf(tmp_path):
         assert response.status_code == 200
         assert response.json()["ok"] is True
         assert not (tmp_path / "data" / "张三").exists()
+        assert versions.list("张三") == []

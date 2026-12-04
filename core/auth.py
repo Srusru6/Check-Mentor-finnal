@@ -306,6 +306,7 @@ class AuthUser:
     username: str
     role: str
     review_only: bool = False
+    can_edit: bool = False
 
 
 @dataclass(frozen=True)
@@ -337,6 +338,7 @@ CREATE TABLE IF NOT EXISTS users (
     password_hash TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT 'user' CHECK(role IN ('admin', 'user')),
     review_only INTEGER NOT NULL DEFAULT 0,
+    can_edit INTEGER NOT NULL DEFAULT 0,
     totp_secret TEXT NOT NULL DEFAULT '',
     last_totp_step INTEGER NOT NULL DEFAULT 0,
     disabled INTEGER NOT NULL DEFAULT 0,
@@ -414,6 +416,10 @@ class AuthStore:
                     conn.execute(
                         "ALTER TABLE users ADD COLUMN review_only INTEGER NOT NULL DEFAULT 0"
                     )
+                if "can_edit" not in columns:
+                    conn.execute(
+                        "ALTER TABLE users ADD COLUMN can_edit INTEGER NOT NULL DEFAULT 0"
+                    )
                 conn.commit()
             finally:
                 conn.close()
@@ -489,6 +495,7 @@ class AuthStore:
         *,
         role: str = "user",
         review_only: bool = False,
+        can_edit: bool = False,
         totp_secret: str = "",
         last_totp_step: int = 0,
     ) -> AuthUser:
@@ -498,6 +505,8 @@ class AuthStore:
             raise ValueError("角色只能是 admin 或 user")
         if review_only and role != "user":
             raise ValueError("审核账号必须是普通 user 角色")
+        if review_only and can_edit:
+            raise ValueError("只读审核账号不能同时拥有编辑权限")
         now = _now()
         password_hash = hash_password(password)
         try:
@@ -505,16 +514,17 @@ class AuthStore:
                 cursor = conn.execute(
                     """
                     INSERT INTO users
-                        (username, password_hash, role, review_only, totp_secret,
-                         last_totp_step, disabled, failed_attempts, locked_until,
-                         created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?)
+                        (username, password_hash, role, review_only, can_edit,
+                         totp_secret, last_totp_step, disabled, failed_attempts,
+                         locked_until, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?)
                     """,
                     (
                         username,
                         password_hash,
                         role,
                         1 if review_only else 0,
+                        1 if can_edit else 0,
                         totp_secret,
                         int(last_totp_step),
                         now,
@@ -524,9 +534,19 @@ class AuthStore:
                 user_id = int(cursor.lastrowid)
         except sqlite3.IntegrityError as exc:
             raise ValueError("用户名已存在") from exc
-        self._audit("user_created", username, role=role, review_only=review_only)
+        self._audit(
+            "user_created",
+            username,
+            role=role,
+            review_only=review_only,
+            can_edit=can_edit,
+        )
         return AuthUser(
-            id=user_id, username=username, role=role, review_only=review_only
+            id=user_id,
+            username=username,
+            role=role,
+            review_only=review_only,
+            can_edit=can_edit,
         )
 
     def set_password(self, username: str, password: str) -> None:
@@ -607,8 +627,8 @@ class AuthStore:
         with self._db() as conn:
             rows = conn.execute(
                 """
-                SELECT id, username, role, review_only, totp_secret, disabled,
-                       failed_attempts, locked_until, created_at, updated_at
+                SELECT id, username, role, review_only, can_edit, totp_secret,
+                       disabled, failed_attempts, locked_until, created_at, updated_at
                 FROM users ORDER BY username
                 """
             ).fetchall()
@@ -618,6 +638,7 @@ class AuthStore:
                 "username": row["username"],
                 "role": row["role"],
                 "review_only": bool(row["review_only"]),
+                "can_edit": bool(row["can_edit"]),
                 "totp": bool(row["totp_secret"]),
                 "disabled": bool(row["disabled"]),
                 "failed_attempts": int(row["failed_attempts"] or 0),
@@ -787,6 +808,7 @@ class AuthStore:
                 username=row["username"],
                 role=row["role"],
                 review_only=bool(row["review_only"]),
+                can_edit=bool(row["can_edit"]),
             ),
         )
 
@@ -1007,7 +1029,7 @@ class AuthStore:
         with self._db() as conn:
             row = conn.execute(
                 """
-                SELECT s.*, u.username, u.role, u.review_only, u.disabled
+                SELECT s.*, u.username, u.role, u.review_only, u.can_edit, u.disabled
                 FROM sessions s JOIN users u ON u.id = s.user_id
                 WHERE s.token_hash = ?
                 """,
@@ -1034,6 +1056,7 @@ class AuthStore:
                 username=row["username"],
                 role=row["role"],
                 review_only=bool(row["review_only"]),
+                can_edit=bool(row["can_edit"]),
             ),
             csrf_token=row["csrf_token"],
             created_at=float(row["created_at"]),
@@ -1119,8 +1142,14 @@ def _read_password(args: argparse.Namespace, *, confirm: bool = True) -> str:
 
 def _cmd_add_user(store: AuthStore, args: argparse.Namespace) -> int:
     password = _read_password(args)
-    user = store.create_user(args.username, password, role="admin" if args.admin else "user")
-    print(f"已创建用户 {user.username}（角色：{user.role}）")
+    user = store.create_user(
+        args.username,
+        password,
+        role="admin" if args.admin else "user",
+        can_edit=bool(getattr(args, "editor", False)),
+    )
+    role = "admin" if user.role == "admin" else ("editor" if user.can_edit else "user")
+    print(f"已创建用户 {user.username}（角色：{role}）")
     return 0
 
 
@@ -1139,7 +1168,11 @@ def _cmd_list_users(store: AuthStore, _: argparse.Namespace) -> int:
     print(f"{'用户名':<24} {'角色':<8} {'TOTP':<5} {'状态':<8} {'失败':<5} {'锁定至'}")
     for user in users:
         status = "禁用" if user["disabled"] else "正常"
-        role = "reviewer" if user.get("review_only") else user["role"]
+        role = (
+            "reviewer"
+            if user.get("review_only")
+            else ("editor" if user.get("can_edit") else user["role"])
+        )
         print(
             f"{user['username']:<24} {role:<8} "
             f"{'是' if user['totp'] else '否':<5} {status:<8} "
@@ -1225,6 +1258,11 @@ def build_parser() -> argparse.ArgumentParser:
     add = sub.add_parser("add-user", help="创建用户")
     add.add_argument("username")
     add.add_argument("--admin", action="store_true", help="授予管理员角色")
+    add.add_argument(
+        "--editor",
+        action="store_true",
+        help="授予审核编辑权限（可修改报告、使用 AI 协同编辑和版本回退）",
+    )
     add.add_argument("--password-stdin", action="store_true", help="从 stdin 读取密码（自动化用）")
     add.set_defaults(func=_cmd_add_user)
 

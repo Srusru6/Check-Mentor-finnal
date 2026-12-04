@@ -246,6 +246,43 @@ def _clean_requirements(text: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
 
 
+_INTERNAL_NOTE_HEADING_RE = re.compile(
+    r"(?:导师备注|内部备注|维护备注|内部说明|维护说明)", re.I
+)
+_INTERNAL_NOTE_LINE_RE = re.compile(
+    r"仅供维护人员参考|仅供内部参考|内部使用", re.I
+)
+
+
+def _strip_internal_notes(text: str) -> str:
+    """删除提交模板中的维护备注，避免把内部联系方式写进报告附件。"""
+    lines = str(text or "").replace("\r\n", "\n").splitlines()
+    output: list[str] = []
+    index = 0
+    while index < len(lines):
+        heading = re.match(r"^(#{1,6})\s*(.*?)\s*$", lines[index])
+        if (
+            heading
+            and len(heading.group(1)) >= 2
+            and _INTERNAL_NOTE_HEADING_RE.search(heading.group(2))
+        ):
+            level = len(heading.group(1))
+            end = index + 1
+            while end < len(lines):
+                next_heading = re.match(r"^(#{1,6})\s*", lines[end])
+                if next_heading and len(next_heading.group(1)) <= level:
+                    break
+                end += 1
+            index = end
+            continue
+        if _INTERNAL_NOTE_LINE_RE.search(lines[index]):
+            index += 1
+            continue
+        output.append(lines[index])
+        index += 1
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(output)).strip()
+
+
 def _requirements(data_root: Path) -> str:
     try:
         text = (data_root / "teacher_requirements.md").read_text(
@@ -464,6 +501,8 @@ def build_report_payload(
         "affiliation": affiliation,
         "profile": profile,
         "teacher_requirements": requirements[:6000],
+        # 完整教师提交原文，仅用于报告末尾附件，不送入写作模型。
+        "original_submission": _strip_internal_notes(requirements)[:20000],
         "statistics": {
             "total_publications": _as_int(stats.get("total")) or len(entries),
             "representative_count": _as_int(stats.get("representative"))
@@ -497,6 +536,7 @@ def writer_payload(payload: dict[str, Any]) -> dict[str, Any]:
     data = copy.deepcopy(payload)
     data.pop("representative_works", None)
     data.pop("project_ideas", None)
+    data.pop("original_submission", None)
     teacher_name = str(payload.get("teacher") or "")
     data["teacher"] = teacher_name
     data["teacher_display"] = teacher_display_name(
@@ -1130,21 +1170,154 @@ def _citation_suffix(entries: list[dict[str, Any]], limit: int = 2) -> str:
     return "".join(f"[^{ref_id}]" for ref_id in ids)
 
 
-_TEACHER_MESSAGE_KEYWORDS_RE = re.compile(
-    r"欢迎|招生|招收|加入|本科生|研究生|学生|希望|期待|申请|指导|好奇|独立思考|动手",
+_MESSAGE_HEADING_SEARCH_RE = re.compile(
+    r"(?:导师寄语|教授寄语|寄语|message to students?|a message to students?)",
     re.I,
 )
 
 
+def _looks_like_student_message(text: str) -> bool:
+    """判断段落是否在直接面向学生说话，避免把个人简介误当寄语。"""
+    value = str(text or "")
+    patterns = (
+        r"(?:欢迎|诚邀|邀请)[^。！？\n]{0,80}(?:加入|报考|联系|申请|同学|本科生|研究生)",
+        r"招生|招收",
+        r"(?:本科生|研究生|同学们|同学)[^。！？\n]{0,80}(?:加入|课题组|感兴趣|欢迎|联系)",
+        r"(?:希望|期待)[^。！？\n]{0,40}(?:你|同学|本科生|研究生)"
+        r"[^。！？\n]{0,100}(?:加入|课题组|兴趣|好奇|实验|学习|探索)",
+    )
+    return any(re.search(pattern, value) for pattern in patterns)
+
+
+def _explicit_teacher_message(text: str) -> str:
+    """优先从“导师寄语”章节原样取出正文；没有该章节时返回空。"""
+    lines = str(text or "").replace("\r\n", "\n").splitlines()
+    for index, line in enumerate(lines):
+        heading = re.match(r"^(#{1,6})\s*(.*?)\s*$", line)
+        if (
+            not heading
+            or len(heading.group(1)) < 2
+            or not _MESSAGE_HEADING_SEARCH_RE.search(heading.group(2))
+        ):
+            continue
+        level = len(heading.group(1))
+        end = index + 1
+        while end < len(lines):
+            next_heading = re.match(r"^(#{1,6})\s*", lines[end])
+            if next_heading and len(next_heading.group(1)) <= level:
+                break
+            end += 1
+        body = "\n".join(lines[index + 1 : end]).strip()
+        if body and not _PLACEHOLDER_MESSAGE_RE.match(body):
+            return body
+    return ""
+
+
 def extract_teacher_message(*texts: str) -> str:
-    """从教师提交文本中提取面向学生的寄语段落；没有则返回空字符串。"""
-    paragraphs: list[str] = []
+    """直接复制教师提交的寄语/说明段落，不做改写。
+
+    优先取显式的“导师寄语 / 教授寄语”章节；没有时退回最后一个面向学生的
+    段落。与旧实现不同，不再把所有含关键词的段落拼接起来，避免混入个人
+    简介或研究方向。
+    """
     for text in texts:
-        for block in re.split(r"\n\s*\n", str(text or "")):
-            cleaned = block.strip()
-            if cleaned and _TEACHER_MESSAGE_KEYWORDS_RE.search(cleaned):
-                paragraphs.append(cleaned)
-    return "\n\n".join(paragraphs)
+        message = _explicit_teacher_message(text)
+        if message:
+            return message
+    for text in texts:
+        blocks = [
+            block.strip()
+            for block in re.split(r"\n\s*\n", str(text or ""))
+            if block.strip()
+        ]
+        candidates = [
+            block for block in blocks if _looks_like_student_message(block)
+        ]
+        if candidates:
+            return candidates[-1]
+    return ""
+
+
+def strip_teacher_message_section(content: str) -> str:
+    """删除报告中任何“教授寄语”章节，由系统统一追加教师原文。"""
+    lines = str(content or "").splitlines()
+    output: list[str] = []
+    index = 0
+    while index < len(lines):
+        heading = re.match(r"^(#+)\s*(.*?)\s*$", lines[index])
+        if (
+            heading
+            and len(heading.group(1)) >= 2
+            and _MESSAGE_HEADING_SEARCH_RE.search(heading.group(2))
+        ):
+            level = len(heading.group(1))
+            end = index + 1
+            while end < len(lines):
+                next_heading = re.match(r"^(#+)\s*", lines[end])
+                if next_heading and len(next_heading.group(1)) <= level:
+                    break
+                end += 1
+            index = end
+            continue
+        output.append(lines[index])
+        index += 1
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(output)).strip()
+
+
+def _meaningful_original(text: str) -> bool:
+    plain = re.sub(r"^#{1,6}\s*", "", str(text or ""), flags=re.M)
+    plain = re.sub(r"\s+", "", plain)
+    return len(plain) >= 10 and plain not in ("初次建立", "无", "暂无", "未提供")
+
+
+def finalize_report_with_teacher_text(
+    report: str, payload: dict[str, Any], language: str = "Chinese"
+) -> str:
+    """用教师原文替换通用寄语，并在报告末尾追加提交原文附件。"""
+    english = _is_english_language(language)
+    content = strip_teacher_message_section(report)
+    message = extract_teacher_message(
+        str(payload.get("teacher_requirements") or ""),
+        str(payload.get("profile") or ""),
+    )
+    if message:
+        heading = "## 3. Message to Students" if english else "## 三、教授寄语"
+        message_block = f"{heading}\n\n{message}"
+        # 教授寄语属于正文，应放在参考文献之前、原文附件之前。
+        reference_heading = re.search(
+            r"^##\s*(?:参考文献|References)",
+            content,
+            flags=re.I | re.M,
+        )
+        if reference_heading:
+            content = (
+                content[: reference_heading.start()].rstrip()
+                + "\n\n"
+                + message_block
+                + "\n\n"
+                + content[reference_heading.start() :].lstrip()
+            )
+        else:
+            content = content.rstrip() + "\n\n" + message_block
+
+    original = _strip_internal_notes(
+        str(
+            payload.get("original_submission")
+            or payload.get("teacher_requirements")
+            or ""
+        )
+    ).strip()
+    if _meaningful_original(original):
+        heading = (
+            "## Appendix: Teacher Submission"
+            if english
+            else "## 附录：教师提交原文"
+        )
+        content = (
+            content.rstrip()
+            + f"\n\n---\n\n{heading}\n\n{original}\n"
+        )
+    return content.strip() + "\n"
 
 
 def build_fallback_report(

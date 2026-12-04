@@ -867,15 +867,16 @@ def _materialize_submission(path: Path) -> tuple[dict[str, Any] | None, Path]:
 def _submission_profile_text(
     data: dict[str, Any],
     root: Path | None = None,
-    limit: int = 4000,
+    limit: int = 8000,
 ) -> str:
     """教师提交的课题组 / 研究方向自述，兼容 sections 与常见整文字段。"""
     chunks: list[str] = []
     for section in _as_list(_ci_get(data, _SECTION_LIST_KEYS)):
         if isinstance(section, str):
             text = section.strip()
-            if text:
-                chunks.append(text)
+            cleaned = clean_teacher_text(text, mode="profile")
+            if cleaned:
+                chunks.append(cleaned)
             continue
         if not isinstance(section, dict):
             continue
@@ -884,15 +885,19 @@ def _submission_profile_text(
         )
         if not content:
             continue
-        title = _as_text(_ci_get(section, ("title", "name", "heading")))
-        chunks.append((f"### {title}\n" if title else "") + content)
+        cleaned = clean_teacher_text(content, mode="profile")
+        if cleaned:
+            title = _as_text(_ci_get(section, ("title", "name", "heading")))
+            chunks.append((f"### {title}\n\n" if title else "") + cleaned)
     text = "\n\n".join(chunks).strip()
 
     if not text:
-        text = _as_text(_ci_get(data, _PROFILE_KEYS))
+        text = clean_teacher_text(
+            _as_text(_ci_get(data, _PROFILE_KEYS)), mode="profile"
+        )
     if not text and root is not None:
         for summary in _summary_candidates(root):
-            text = _read_text_member(summary).strip()
+            text = clean_teacher_text(_read_text_member(summary), mode="profile")
             if text:
                 break
     return text[:limit]
@@ -941,7 +946,23 @@ def _normalize_publication(raw: Any) -> dict[str, Any] | None:
     pdf_value = _ci_get(raw, _PDF_KEYS)
     pdf = ""
     if isinstance(pdf_value, dict):
-        pdf = _as_text(_ci_get(pdf_value, ("path", "url", "href", "name")))
+        pdf = _as_text(
+            _ci_get(
+                pdf_value,
+                (
+                    "storedName",
+                    "stored_name",
+                    "originalName",
+                    "original_name",
+                    "filename",
+                    "fileName",
+                    "path",
+                    "url",
+                    "href",
+                    "name",
+                ),
+            )
+        )
     else:
         pdf = _as_text(pdf_value)
 
@@ -1312,17 +1333,215 @@ _REQUIREMENT_KEYS = (
 )
 
 
+_MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*$")
+_SUBMISSION_HEADER_RES = (
+    re.compile(r"^#\s*导师资料提交\b", re.I),
+    re.compile(r"^-\s*提交时间\s*[：:]", re.I),
+    re.compile(r"^-\s*姓名\s*[：:]", re.I),
+    re.compile(r"^-\s*单位\s*[：:]", re.I),
+    re.compile(r"^-\s*联系邮箱\s*[：:]", re.I),
+    re.compile(r"^-\s*联系电话\s*[：:]", re.I),
+)
+# 提交模板里的说明块（“本文档供……直接复制使用”）不是教师自述。
+_USAGE_HINT_RE = re.compile(
+    r"使用说明|直接复制|提交前建议|提交时直接复制|本文档供", re.I
+)
+# 论文清单 / 数据来源 / 模板说明等章节不属于教师要求或自述。
+_NON_TEACHER_SECTION_RE = re.compile(
+    r"(?:代表性?论文|重要论文|论文清单|论文列表|备选论文|论文亮点|论文数据|"
+    r"代表性成果|selected\s+publications?|publications?|publication\s+list|"
+    r"数据来源|参考来源|参考文献|附录|使用说明|纯文本清单)",
+    re.I,
+)
+# “纯文本版（供表单粘贴）”等是同一内容的模板副本，避免重复展示。
+_TEMPLATE_SECTION_RE = re.compile(
+    r"(?:纯文本版|供表单|直接粘贴|粘贴版)", re.I
+)
+_PROFILE_SECTION_RE = re.compile(
+    r"(?:个人简介|个人介绍|个人履历|自我介绍|个人自述|自述|课题组介绍|"
+    r"研究方向|研究兴趣|研究领域|研究内容|课题组)",
+    re.I,
+)
+_REQUIREMENT_SECTION_RE = re.compile(
+    r"(?:研究方向|研究兴趣|研究领域|研究内容|招生|招收|要求|期望|备注|"
+    r"本次提交说明|提交说明)",
+    re.I,
+)
+_MESSAGE_SECTION_RE = re.compile(
+    r"(?:导师寄语|教授寄语|寄语)", re.I
+)
+_TEACHER_SECTION_RE = re.compile(
+    _PROFILE_SECTION_RE.pattern
+    + "|"
+    + _REQUIREMENT_SECTION_RE.pattern
+    + "|"
+    + _MESSAGE_SECTION_RE.pattern,
+    re.I,
+)
+_SECTION_MODE_RES = {
+    "all": _TEACHER_SECTION_RE,
+    "profile": _PROFILE_SECTION_RE,
+    "requirements": _REQUIREMENT_SECTION_RE,
+    "message": _MESSAGE_SECTION_RE,
+}
+
+
+def _drop_usage_blockquotes(lines: list[str]) -> list[str]:
+    """删除包含“使用说明 / 直接复制”的引用块，保留教师正文引用。"""
+    result: list[str] = []
+    index = 0
+    while index < len(lines):
+        if lines[index].lstrip().startswith(">"):
+            end = index
+            block: list[str] = []
+            while end < len(lines) and (
+                lines[end].lstrip().startswith(">") or not lines[end].strip()
+            ):
+                block.append(lines[end])
+                end += 1
+            if _USAGE_HINT_RE.search("\n".join(block)):
+                index = end
+                continue
+        result.append(lines[index])
+        index += 1
+    return result
+
+
+def _strip_markdown_tables(lines: list[str]) -> list[str]:
+    """删除 Markdown 表格行；表格内容通常由结构化元数据单独提供。"""
+    result: list[str] = []
+    in_table = False
+    for line in lines:
+        if line.strip().startswith("|"):
+            in_table = True
+            continue
+        if in_table:
+            in_table = False
+        result.append(line)
+    return result
+
+
+def _markdown_sections(lines: list[str]) -> list[dict[str, Any]]:
+    """按标题层级把 Markdown 拆成扁平段落，记录父级索引。"""
+    sections: list[dict[str, Any]] = [
+        {"level": 0, "title": "", "lines": [], "parent": None}
+    ]
+    stack = [0]
+    for line in lines:
+        match = _MD_HEADING_RE.match(line)
+        if match:
+            level = len(match.group(1))
+            while len(stack) > 1 and sections[stack[-1]]["level"] >= level:
+                stack.pop()
+            sections.append(
+                {
+                    "level": level,
+                    "title": match.group(2).strip(),
+                    "lines": [],
+                    "parent": stack[-1],
+                }
+            )
+            stack.append(len(sections) - 1)
+        else:
+            sections[stack[-1]]["lines"].append(line)
+    return sections
+
+
+def _clean_heading_title(title: str) -> str:
+    """去掉标题中的“供表单填写”说明与中文序号，保留可读标题。"""
+    value = re.sub(r"[（(][^）)]*供[^）)]*[）)]", "", str(title or ""))
+    value = re.sub(r"^[一二三四五六七八九十\d]+[、.．)]\s*", "", value)
+    return re.sub(r"\s{2,}", " ", value).strip()
+
+
+def _section_matches(
+    sections: list[dict[str, Any]], index: int, pattern: re.Pattern[str]
+) -> bool:
+    current: int | None = index
+    while current is not None:
+        title = str(sections[current]["title"] or "")
+        if title and pattern.search(title):
+            return True
+        current = sections[current]["parent"]
+    return False
+
+
+def clean_teacher_text(text: str, *, mode: str = "all") -> str:
+    """清洗教师提交的 Markdown，只保留教师自述、要求与寄语。
+
+    ``mode``：
+    - ``all``：自述 + 要求 + 寄语（用于写入 teacher_requirements.md）；
+    - ``profile``：个人简介 / 研究方向（用于主页与审核页的教师自述）；
+    - ``requirements``：招生 / 要求 / 备注 / 提交说明；
+    - ``message``：导师寄语。
+
+    提交模板中的“使用说明”、论文清单、备选论文、数据来源等章节会被删除；
+    论文清单后面的导师寄语仍会保留，且不会再因统一截断而丢失。
+    """
+    raw = str(text or "").replace("\r\n", "\n")
+    lines = [
+        line
+        for line in raw.splitlines()
+        if not any(pattern.search(line.strip()) for pattern in _SUBMISSION_HEADER_RES)
+    ]
+    lines = _drop_usage_blockquotes(lines)
+    sections = _markdown_sections(lines)
+    include_re = _SECTION_MODE_RES.get(mode, _TEACHER_SECTION_RE)
+
+    included: list[int] = []
+    for index in range(1, len(sections)):
+        if _section_matches(sections, index, _NON_TEACHER_SECTION_RE):
+            continue
+        if _section_matches(sections, index, _TEMPLATE_SECTION_RE):
+            continue
+        if _section_matches(sections, index, include_re):
+            included.append(index)
+
+    output_lines: list[str] = []
+    # 没有标题的纯文本教师自述保存在 preamble 中；有标题时 preamble 仍可能
+    # 包含教师正文（例如“研究兴趣”是一行普通文本而不是标题）。
+    preamble = [line for line in sections[0]["lines"]]
+    if not included:
+        if mode == "message":
+            return ""
+        # 当前模式没有命中标题时，退回清洗后的全部教师章节，避免把
+        # “教师资料”这类中性标题下的正文误删。
+        included = [
+            index
+            for index in range(1, len(sections))
+            if not _section_matches(sections, index, _NON_TEACHER_SECTION_RE)
+            and not _section_matches(sections, index, _TEMPLATE_SECTION_RE)
+        ]
+    if included or preamble:
+        if preamble:
+            output_lines.extend(preamble)
+        for index in included:
+            section = sections[index]
+            raw_title = str(section["title"] or "").strip()
+            title = _clean_heading_title(raw_title)
+            # 导师寄语卡片自身已有标题，正文里不再重复“导师寄语”大标题；
+            # 其下的“我们在做什么”等小标题仍然保留。
+            skip_message_heading = (
+                mode == "message" and bool(_MESSAGE_SECTION_RE.search(title))
+            )
+            if title and not skip_message_heading:
+                output_lines.append("#" * int(section["level"]) + " " + title)
+            output_lines.extend(section["lines"])
+
+    output_lines = _strip_markdown_tables(output_lines)
+    output_lines = [
+        line
+        for line in output_lines
+        if not re.fullmatch(r"\s*(?:-{3,}|\*{3,}|_{3,})\s*", line)
+    ]
+    cleaned = "\n".join(output_lines)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
 def _strip_publication_sections(text: str) -> str:
-    """从 summary.md 全文中截掉论文列表，只保留教师要求 / 自述部分。"""
-    if not text:
-        return ""
-    parts = re.split(
-        r"\n\s*#{2,4}\s*(?:重要论文|代表论文|代表性成果|论文列表|Publications?)\b",
-        text,
-        maxsplit=1,
-        flags=re.IGNORECASE,
-    )
-    return parts[0].strip()
+    """兼容旧调用：返回去掉论文清单后的教师文本。"""
+    return clean_teacher_text(text, mode="all")
 
 
 def extract_teacher_requirements(input_path: str | Path) -> str:
@@ -1364,29 +1583,44 @@ def extract_teacher_requirements(input_path: str | Path) -> str:
             text = ""
         if text:
             title = _as_text(_ci_get(section, ("title", "name", "heading")))
-            chunks.append((f"## {title}\n\n" if title else "") + text)
+            cleaned = clean_teacher_text(text, mode="all")
+            if cleaned:
+                chunks.append((f"## {title}\n\n" if title else "") + cleaned)
 
     for key in _REQUIREMENT_KEYS:
         text = _as_text(_ci_get(data, (key,)))
         if text:
-            chunks.append(text)
+            cleaned = clean_teacher_text(text, mode="all")
+            if cleaned:
+                chunks.append(cleaned)
 
     teacher = _ci_get(data, ("teacher", "basicInfo", "applicant", "profile"))
     if isinstance(teacher, dict):
         notes = _as_text(_ci_get(teacher, ("notes", "remarks", "requirements", "message")))
+        notes = clean_teacher_text(notes, mode="all")
         if notes:
             chunks.append("## 导师备注\n\n" + notes)
 
-    full_document = _as_text(_ci_get(data, ("fullDocument", "full_document")))
+    full_document_value = _ci_get(data, ("fullDocument", "full_document"))
+    # fullDocument 在提交清单里可能是文件元数据对象；只有字符串才是正文。
+    full_document = (
+        full_document_value.strip()
+        if isinstance(full_document_value, str)
+        else ""
+    )
     if full_document and full_document.lower() not in ("none", "null", "nan"):
-        chunks.append(_requirements_from_text(full_document))
+        cleaned = clean_teacher_text(full_document, mode="all")
+        if cleaned:
+            chunks.append(cleaned)
 
     # submission.json 缺少自述时，从 summary.md 提取（去掉论文列表部分）
     if not chunks and root.is_dir():
         for summary in _summary_candidates(root):
-            chunks.append(_requirements_from_text(_read_text_member(summary)))
+            cleaned = clean_teacher_text(_read_text_member(summary), mode="all")
+            if cleaned:
+                chunks.append(cleaned)
 
-    # 去重并保持顺序
+    # 去重并保持顺序；清洗后再限制长度，避免“导师寄语”被论文表挤掉。
     seen: set[str] = set()
     unique: list[str] = []
     for chunk in chunks:
@@ -1395,14 +1629,11 @@ def extract_teacher_requirements(input_path: str | Path) -> str:
             continue
         seen.add(chunk)
         unique.append(chunk)
-    return "\n\n".join(unique)[:8000]
+    return "\n\n".join(unique)[:16000]
 
 
 def _requirements_from_text(text: str) -> str:
-    text = _strip_publication_sections(text or "")
-    # 去掉只有标题、没有实际内容的片段
-    lines = [line for line in text.splitlines() if line.strip()]
-    return "\n".join(lines).strip()
+    return clean_teacher_text(text, mode="all")
 
 
 _SNAPSHOT_FILE_SUFFIXES = (".pdf", ".md", ".markdown", ".txt", ".json", ".docx")
@@ -1432,6 +1663,41 @@ def _snapshot_files(path: Path, root: Path, limit: int = 300) -> list[str]:
         if len(files) >= limit:
             break
     return files
+
+
+def _enrich_snapshot_publications(
+    publications: list[dict[str, Any]], root: Path
+) -> None:
+    """用提交包内 PDF 的内嵌元数据修正“20.pdf”式占位标题与 DOI。"""
+    from .title_repair import is_weak_title, normalize_title_text
+
+    used: set[Path] = set()
+    for pub in publications:
+        if not isinstance(pub, dict):
+            continue
+        pdf = _resolve_submission_pdf(root, pub.get("pdf"), used)
+        if pdf is None:
+            continue
+        used.add(pdf)
+        doc_meta = _pdf_doc_metadata(pdf)
+        if not doc_meta:
+            continue
+        raw_title = pub.get("title")
+        doc_title = normalize_title_text(doc_meta.get("title"))
+        if doc_title and is_weak_title(doc_title):
+            doc_title = ""
+        if doc_title and (not raw_title or is_weak_title(raw_title)):
+            pub["title"] = doc_title
+        if not str(pub.get("doi") or "").strip():
+            doc_doi = extract_doi(str(doc_meta.get("subject") or ""))
+            if doc_doi:
+                pub["doi"] = doc_doi
+                if not str(pub.get("url") or "").strip():
+                    pub["url"] = f"https://doi.org/{doc_doi}"
+        if not pub.get("authors"):
+            pub["authors"] = _authors_from_meta(doc_meta)
+        if not str(pub.get("pdf") or "").strip():
+            pub["pdf"] = str(pdf)
 
 
 def extract_submission_snapshot(
@@ -1498,6 +1764,10 @@ def extract_submission_snapshot(
         snapshot["institute"] = institute
         snapshot["profile"] = _submission_profile_text(data, root)
         snapshot["publications"] = _publications_from_data(data)
+        try:
+            _enrich_snapshot_publications(snapshot["publications"], root)
+        except Exception as exc:
+            print(f"[WARN] 提交快照论文元数据补全失败: {exc}")
     snapshot["files"] = _snapshot_files(path, root)
 
     # 单文件 / 无清单场景：至少保留一个可识别的论文条目
@@ -1834,8 +2104,15 @@ def _arxiv_metadata(arxiv_id: str, cache_dir: Path) -> dict[str, Any] | None:
 
 
 def _title_from_text(md_text: str, doc_meta: dict[str, Any]) -> str:
+    from .title_repair import is_weak_title
+
     meta_title = (doc_meta.get("title") or "").strip()
-    if meta_title and len(meta_title) > 5 and not _HEADER_NOISE_RE.match(meta_title):
+    if (
+        meta_title
+        and len(meta_title) > 5
+        and not is_weak_title(meta_title)
+        and not _HEADER_NOISE_RE.match(meta_title)
+    ):
         return meta_title
 
     for raw_line in (md_text or "").splitlines():
@@ -1865,16 +2142,34 @@ def enrich_metadata(
     hint: dict[str, Any] | None = None,
 ) -> PaperMetadataInfo:
     """从正文 + PDF 元数据 + Crossref/arXiv 自动补全论文元数据。"""
+    from .title_repair import is_weak_title, normalize_title_text
+
     hint = hint or {}
-    doc_meta = _pdf_doc_metadata(pdf_path) if pdf_path and pdf_path.suffix.lower() == ".pdf" else {}
+    doc_meta = (
+        _pdf_doc_metadata(pdf_path)
+        if pdf_path and pdf_path.suffix.lower() == ".pdf"
+        else {}
+    )
+    doc_title = normalize_title_text(doc_meta.get("title"))
+    if doc_title and is_weak_title(doc_title):
+        doc_title = ""
 
     head = (md_text or "")[:30000]
-    doi = str(hint.get("doi") or "").strip() or extract_doi(head)
+    doc_doi = extract_doi(str(doc_meta.get("subject") or ""))
+    doi = (
+        str(hint.get("doi") or "").strip()
+        or doc_doi
+        or extract_doi(head)
+    )
     arxiv_id = str(hint.get("arxiv_id") or "").strip() or extract_arxiv_id(head)
     if not doi and arxiv_id:
         doi = f"10.48550/arXiv.{arxiv_id}"
 
     title = str(hint.get("title") or "").strip()
+    if title and is_weak_title(title):
+        # "paper85.pdf" / "20.pdf" 这类文件名不是论文标题，交给 PDF 元数据
+        # 与正文标题回退，避免把占位符写入 metadata_items.json。
+        title = ""
     authors = [str(a).strip() for a in (hint.get("authors") or []) if str(a).strip()]
     publish_date = str(hint.get("publish_date") or hint.get("issued") or "").strip()
     venue = str(hint.get("venue") or "").strip()
@@ -1897,7 +2192,7 @@ def enrich_metadata(
         publish_date = publish_date or remote.get("publish_date", "")
         venue = venue or remote.get("venue", "")
 
-    title = title or _title_from_text(md_text, doc_meta)
+    title = title or doc_title or _title_from_text(md_text, doc_meta)
     authors = authors or _authors_from_meta(doc_meta)
     if not publish_date and arxiv_id:
         # 新式 arXiv ID 的 YYMM 前缀可推断年份（如 2411.xxxxx -> 2024）
@@ -2257,6 +2552,18 @@ class IngestionPipeline:
             )
 
         manifest = self._write_outputs(papers)
+        # 元数据写入后立即修复 DOI / 文件名式弱标题，避免主页和后续报告
+        # 继续使用 "paper85"、"20" 这类占位标题。
+        try:
+            from .title_repair import repair_metadata_titles
+
+            repaired = repair_metadata_titles(self.data_root)
+            if repaired.get("changed"):
+                print(
+                    f"[OK] 已修复 {repaired['changed']} 个论文标题"
+                )
+        except Exception as exc:
+            print(f"[WARN] 标题修复失败（继续使用现有标题）: {exc}")
         print(
             f"[OK] 规范化完成: main={manifest['counts']['main']}, "
             f"ref1={manifest['counts']['ref1']}, cited={manifest['counts']['cited']}"

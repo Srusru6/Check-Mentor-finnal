@@ -135,6 +135,14 @@ def run_pdf_report(
             json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8"
         )
         print(f"[INFO] 已保存提交快照: {snapshot_path}")
+        try:
+            from .title_repair import repair_submission_snapshot_titles
+
+            repaired = repair_submission_snapshot_titles(data_root)
+            if repaired:
+                print(f"[OK] 已修复提交快照中的 {repaired} 个论文标题")
+        except Exception as exc:
+            print(f"[WARN] 提交快照标题修复失败: {exc}")
     except Exception as exc:
         print(f"[WARN] 提交快照保存失败: {exc}")
 

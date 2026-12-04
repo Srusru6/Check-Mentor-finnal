@@ -41,12 +41,17 @@ from .report_writer import (
     strip_meta_discourse,
     teacher_display_name,
 )
-from .teacher_departments import load_teacher_departments
+from .report_versions import ReportVersionStore
+from .title_repair import is_weak_title
+from .teacher_departments import (
+    load_teacher_departments,
+    resolve_teacher_department,
+)
 
 HOMEPAGE_SUFFIX = "_homepage.html"
 HOMEPAGE_CONTENT_FILENAME = "homepage_content.json"
 REPORT_SUFFIX = "_final_report.md"
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 MAX_PROMPT_PAPERS = 60
 MAX_SELECTED_WORKS = 10
@@ -197,22 +202,8 @@ def _humanize_title(value: Any) -> str:
 
 
 def _title_is_weak(value: Any) -> bool:
-    """判断标题是否只是 DOI / 文件名占位符（公开记录里通常有完整标题）。"""
-    text = str(value or "").strip()
-    if not text:
-        return True
-    if re.match(
-        r"^(?:10\.\d{4,}|s\d{4,}\s|PhysRev|arXiv|PRL|PRX|[a-z]{2,}\.\d"
-        r"|\d{4}\.\d{4,}|\d{4}[a-z]?[-_\s])",
-        text,
-        flags=re.I,
-    ):
-        return True
-    if not text.isascii():
-        return False
-    if len(text) >= 40 or " " in text and len(text) >= 24:
-        return False
-    return bool(re.fullmatch(r"[A-Za-z0-9._/\- ]{1,45}", text))
+    """判断标题是否只是 DOI / 文件名 / MathML 占位符。"""
+    return is_weak_title(value)
 
 
 def _catalog_year(item: dict[str, Any]) -> int | None:
@@ -655,8 +646,15 @@ def collect_materials(
     stats = _stats(papers, bohrium, catalog_author)
     departments = load_teacher_departments(config.BASE_DIR)
     departments.update(load_teacher_departments(root))
-    department = departments.get(teacher, "").strip()
-    affiliation = department or _affiliation(snapshot, catalog_author, bohrium)
+    affiliation_fallback = _affiliation(snapshot, catalog_author, bohrium)
+    department = resolve_teacher_department(
+        teacher,
+        institute=str(snapshot.get("institute") or ""),
+        affiliation=affiliation_fallback,
+        catalog_institutions=catalog_author.get("institutions") or [],
+        departments=departments,
+    )
+    affiliation = department or affiliation_fallback
     directions = _seed_directions(requirements, bohrium, catalog_author)
     email = _extract_email(requirements)
     if not email:
@@ -1014,6 +1012,9 @@ def _validate_content(
             return ""
         return strip_meta_discourse(_clean_text(value, limit))
 
+    exact_message = extract_teacher_message(
+        materials.get("requirements"), materials.get("profile")
+    )
     content: dict[str, Any] = {
         "headline": string("headline", 200) or fallback["headline"],
         "tagline": string("tagline", 240) or fallback["tagline"],
@@ -1021,13 +1022,8 @@ def _validate_content(
         "intro": string("intro", MAX_INTRO_CHARS) or fallback["intro"],
         "core_contributions": string("core_contributions", MAX_CORE_CONTRIBUTION_CHARS)
         or fallback["core_contributions"],
-        "student_message": (
-            string("student_message", 1600)
-            if extract_teacher_message(
-                materials.get("requirements"), materials.get("profile")
-            )
-            else ""
-        ),
+        # 教授寄语直接使用教师提交原文，不让模型改写。
+        "student_message": exact_message,
         "research_areas": [],
         "field_frontiers": [],
         "selected_works": [],
@@ -1178,11 +1174,11 @@ def _validate_content(
         "tagline",
         "intro",
         "core_contributions",
-        "student_message",
     ):
         content[key] = add_teacher_honorific(
             str(content.get(key) or ""), teacher, language
         )
+    # 寄语保持教师原文，不做敬称补全或任何改写。
     for area in content["research_areas"]:
         if isinstance(area, dict):
             area["description"] = add_teacher_honorific(
@@ -1509,43 +1505,35 @@ letter-spacing:.02em;box-shadow:0 8px 18px rgba(48,86,211,.24)}
 .brand small{display:block;font-weight:500;color:var(--muted);font-size:11.5px;letter-spacing:.06em}
 .nav{display:flex;gap:16px;flex-wrap:wrap;font-size:13px;font-weight:600}
 .nav a{color:#3d4b66}
-.hero{position:relative;overflow:hidden;color:#fff;
-background:
- radial-gradient(900px 360px at 12% -10%,rgba(83,122,255,.55) 0,transparent 60%),
- radial-gradient(760px 340px at 92% 4%,rgba(14,159,138,.42) 0,transparent 56%),
- linear-gradient(135deg,#0d1730 0%,#172554 100%)}
-.hero::after{content:"";position:absolute;inset:0;pointer-events:none;
-background-image:linear-gradient(rgba(255,255,255,.045) 1px,transparent 1px),
-linear-gradient(90deg,rgba(255,255,255,.045) 1px,transparent 1px);
-background-size:52px 52px;mask-image:linear-gradient(to bottom,#000,transparent 78%)}
+.hero{position:relative;overflow:hidden;color:var(--ink);
+background:#fff;border-bottom:1px solid var(--line)}
 .hero .wrap{position:relative;z-index:1;display:grid;grid-template-columns:1.35fr .65fr;
-gap:36px;padding-top:58px;padding-bottom:54px;align-items:start}
+gap:36px;padding-top:48px;padding-bottom:44px;align-items:start}
 .eyebrow{font-size:11.5px;letter-spacing:.24em;text-transform:uppercase;
-color:#a9bdf5;font-weight:800}
+color:var(--accent);font-weight:700}
 .hero h1{margin:12px 0 8px;font-size:clamp(36px,5.2vw,58px);line-height:1.08;
 letter-spacing:-.02em}
-.hero .affiliation{color:#c9d7ff;font-size:15px;margin:0 0 4px}
-.hero .tagline{margin:10px 0 0;color:#e2e9ff;font-size:17px;max-width:640px}
+.hero .affiliation{color:var(--muted);font-size:15px;margin:0 0 4px}
+.hero .tagline{margin:10px 0 0;color:#3a4762;font-size:17px;max-width:640px}
 .badges{display:flex;gap:9px;flex-wrap:wrap;margin-top:18px}
 .badge{display:inline-flex;align-items:center;gap:6px;padding:4px 11px;border-radius:999px;
-font-size:11.5px;font-weight:800;letter-spacing:.02em}
-.badge.unofficial{background:rgba(255,190,92,.18);color:#ffd99a;
-border:1px solid rgba(255,190,92,.35)}
-.badge.ai{background:rgba(255,255,255,.12);color:#dbe4ff;border:1px solid rgba(255,255,255,.22)}
+font-size:11.5px;font-weight:700;letter-spacing:.02em}
+.badge.unofficial{background:#fff7e6;color:#8a5a12;border:1px solid #f0d9ad}
+.badge.ai{background:#f1f4f8;color:#46536b;border:1px solid var(--line)}
 .actions{display:flex;gap:11px;flex-wrap:wrap;margin-top:24px}
-.btn{display:inline-flex;align-items:center;gap:8px;padding:11px 18px;border-radius:11px;
-background:#fff;color:#172554;font-weight:800;font-size:13.5px;
-box-shadow:0 12px 26px rgba(0,0,0,.18)}
-.btn:hover{text-decoration:none;filter:brightness(1.03)}
-.btn.ghost{background:rgba(255,255,255,.12);color:#fff;box-shadow:none;
-border:1px solid rgba(255,255,255,.3)}
-.quick-card{background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.18);
-border-radius:18px;padding:20px;backdrop-filter:blur(8px)}
+.btn{display:inline-flex;align-items:center;gap:8px;padding:11px 18px;border-radius:10px;
+background:var(--accent);color:#fff;font-weight:700;font-size:13.5px;
+border:1px solid var(--accent)}
+.btn:hover{text-decoration:none;background:#163a5c}
+.btn.ghost{background:#fff;color:var(--accent);box-shadow:none;
+border:1px solid var(--line)}
+.quick-card{background:#f8fafc;border:1px solid var(--line);
+border-radius:18px;padding:20px}
 .quick-card h3{margin:0 0 4px;font-size:13px;letter-spacing:.14em;text-transform:uppercase;
-color:#a9bdf5}
-.quick-card p{margin:8px 0;color:#e2e9ff;font-size:13px;word-break:break-word}
-.quick-card b{color:#fff}
-.quick-card .mail{color:#c9d7ff}
+color:var(--accent)}
+.quick-card p{margin:8px 0;color:var(--muted);font-size:13px;word-break:break-word}
+.quick-card b{color:var(--ink)}
+.quick-card .mail{color:var(--accent)}
 main{padding-bottom:64px}
 .section{margin-top:34px}
 .section-head{display:flex;align-items:baseline;justify-content:space-between;gap:14px;
@@ -1618,8 +1606,24 @@ td .sub{color:var(--muted);font-size:11.5px;margin-top:3px}
 details{margin-top:18px}
 summary{cursor:pointer;color:var(--accent);font-weight:800;font-size:12.5px}
 .msg{border-left:4px solid var(--accent-2);background:#f4fbf9;border-radius:0 14px 14px 0;
-padding:16px 20px;color:#29453f;font-size:14px;white-space:pre-line}
+padding:16px 20px;color:#29453f;font-size:14px}
 .msg p{margin:0 0 10px}.msg p:last-child{margin:0}
+.msg h2,.msg h3,.msg h4,.msg h5,.msg h6{margin:16px 0 6px;font-size:15px;color:#1f4e79;line-height:1.4}
+.msg h2:first-child,.msg h3:first-child,.msg h4:first-child,
+.msg h5:first-child,.msg h6:first-child{margin-top:0}
+.msg ul,.msg ol{margin:0 0 10px;padding-left:20px}
+.msg li{margin:4px 0}
+.msg strong{color:#1f4e79}
+.version-list{list-style:none;margin:0;padding:0}
+.version-item{padding:11px 0;border-bottom:1px dashed var(--line)}
+.version-item:first-child{padding-top:0}
+.version-item:last-child{border-bottom:0;padding-bottom:0}
+.version-top{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+.version-num{font-size:12px;color:#3353c7}
+.version-kind{font-size:10.5px;font-weight:700;background:#eef2ff;color:#3353c7;
+  border-radius:999px;padding:2px 8px}
+.version-meta{font-size:11px;color:var(--muted);margin-left:auto}
+.version-message{margin:5px 0 0;font-size:12.5px;color:#3a4762}
 .footer{margin-top:44px;border-top:1px solid var(--line);padding-top:20px;
 color:var(--muted);font-size:12px;line-height:1.75}
 .footer a{color:#3353c7}
@@ -1633,201 +1637,6 @@ color:var(--muted);font-size:12px;line-height:1.75}
  .hero{color:#111;background:#fff;border-bottom:2px solid #111}
  .hero .affiliation,.hero .tagline,.eyebrow{color:#333}
  .card,.kpi,.area{box-shadow:none}
-}
-
-/* ============================================================
-   Editorial dark homepage theme — original implementation.
-   ============================================================ */
-:root{
-  --ink:#f3efe6;--muted:#98938a;--line:rgba(243,239,230,.15);
-  --bg:#050505;--card:#0b0b0c;--accent:#f3efe6;--accent-2:#9fc4b5;
-  --warm:#c9a46b;--radius:22px;--shadow:0 34px 80px rgba(0,0,0,.42);
-  --serif:"Iowan Old Style","Palatino Linotype","Noto Serif SC","Songti SC","STSong",serif;
-  --sans:"Inter","Helvetica Neue","PingFang SC","Microsoft YaHei","Noto Sans SC",sans-serif;
-}
-html{scroll-behavior:smooth;scrollbar-color:rgba(243,239,230,.3) #050505}
-[id]{scroll-margin-top:96px}
-::selection{background:#f3efe6;color:#050505}
-body{background:var(--bg);color:var(--ink);font-family:var(--sans);font-size:15px;-webkit-font-smoothing:antialiased}
-body::before{content:"";position:fixed;inset:0;z-index:0;pointer-events:none;
-  background:radial-gradient(900px 620px at 12% 0%,rgba(255,255,255,.06),transparent 68%),
-  radial-gradient(720px 520px at 88% 16%,rgba(201,164,107,.06),transparent 66%),
-  linear-gradient(180deg,#050505 0%,#080808 100%)}
-.wrap,main,.topbar,.hero,footer{position:relative;z-index:1}
-a{color:var(--ink);text-decoration:none}
-a:hover{text-decoration:none}
-.topbar{position:fixed;top:0;left:0;right:0;z-index:40;background:rgba(5,5,5,.82);
-  backdrop-filter:blur(18px);border-bottom:1px solid var(--line)}
-.topbar .wrap{min-height:72px}
-.brand{font-family:var(--serif);font-weight:400}
-.avatar{background:transparent;border:1px solid var(--line);color:var(--ink);
-  font-family:var(--serif);font-size:18px;border-radius:50%;box-shadow:none}
-.brand small{color:var(--muted);font-size:9.5px;letter-spacing:.18em;text-transform:uppercase;font-weight:500}
-.nav{gap:22px;font-size:10px;letter-spacing:.16em;text-transform:uppercase;font-weight:500}
-.nav a{position:relative;color:var(--muted);padding:4px 0}
-.nav a::after{content:"";position:absolute;left:0;bottom:0;width:100%;height:1px;background:var(--ink);
-  transform:scaleX(0);transform-origin:right;transition:transform .45s cubic-bezier(.2,.7,.2,1)}
-.nav a:hover{color:var(--ink)}.nav a:hover::after{transform:scaleX(1);transform-origin:left}
-.hero{min-height:94svh;display:flex;align-items:center;background:none;color:var(--ink);
-  padding:150px 0 90px;overflow:hidden}
-.hero::before{content:"";position:absolute;width:60vw;height:60vw;max-width:780px;max-height:780px;
-  right:-18vw;top:-16vw;border-radius:50%;pointer-events:none;
-  background:radial-gradient(circle at 50% 50%,rgba(255,255,255,.09),rgba(255,255,255,0) 66%);
-  filter:blur(10px);animation:orbDrift 18s ease-in-out infinite alternate}
-.hero::after{content:"";position:absolute;left:-16vw;bottom:-24vw;width:54vw;height:54vw;
-  max-width:660px;max-height:660px;border-radius:50%;pointer-events:none;
-  background:radial-gradient(circle at 50% 50%,rgba(201,164,107,.08),rgba(201,164,107,0) 68%);
-  background-size:auto;mask-image:none;-webkit-mask-image:none;
-  filter:blur(12px);animation:orbDrift 22s ease-in-out infinite alternate-reverse}
-.hero .wrap{position:relative;z-index:1;grid-template-columns:1.35fr .65fr;gap:48px;
-  padding-top:0;padding-bottom:0;align-items:end}
-.eyebrow{color:var(--muted);font-size:10.5px;letter-spacing:.28em;font-weight:500}
-.hero h1{font-family:var(--serif);font-weight:400;font-size:clamp(58px,10vw,132px);line-height:.9;
-  letter-spacing:-.045em;margin:18px 0 18px}
-.hero .affiliation{color:var(--muted);font-size:11px;letter-spacing:.18em;text-transform:uppercase}
-.hero .tagline{color:#c9c5bc;font-size:clamp(15px,1.3vw,18px);line-height:1.85;max-width:620px;margin-top:22px}
-.badges{gap:8px;margin-top:26px}
-.badge{border-radius:999px;font-weight:500;font-size:9.5px;letter-spacing:.08em}
-.badge.unofficial{background:rgba(201,164,107,.1);color:#d8b77e;border:1px solid rgba(201,164,107,.25)}
-.badge.ai{background:rgba(255,255,255,.04);color:var(--muted);border:1px solid var(--line)}
-.actions{margin-top:34px;gap:10px}
-.btn{background:rgba(243,239,230,.08);color:var(--ink);border:1px solid var(--line);
-  border-radius:999px;font-weight:600;font-size:12px;letter-spacing:.04em;
-  padding:12px 22px;box-shadow:none;transition:transform .3s,background .3s,border-color .3s}
-.btn:hover{background:rgba(243,239,230,.16);border-color:rgba(243,239,230,.34);
-  filter:none;transform:translateY(-1px);text-decoration:none}
-.btn.ghost{background:transparent;color:var(--ink);border:1px solid var(--line)}
-.btn.ghost:hover{background:rgba(255,255,255,.06)}
-.quick-card{background:rgba(255,255,255,.025);border:1px solid var(--line);border-radius:20px;
-  padding:24px;backdrop-filter:blur(10px)}
-.quick-card h3{font-family:var(--sans);color:var(--muted);font-size:9.5px;letter-spacing:.22em;font-weight:500}
-.quick-card p{color:#c9c5bc;font-size:12px;line-height:1.8}
-.quick-card b{color:var(--ink);font-weight:500;letter-spacing:.05em}
-.quick-card .mail{color:var(--ink)}
-main{padding-bottom:90px;counter-reset:section}
-.section{margin-top:84px}
-.section-head{align-items:flex-end;margin-bottom:22px;padding-bottom:16px;border-bottom:1px solid var(--line)}
-.section-head h2{font-family:var(--serif);font-weight:400;font-size:clamp(32px,4.2vw,56px);
-  letter-spacing:-.03em;line-height:1}
-.section-head h2::before{display:block;counter-increment:section;content:"0" counter(section);
-  font-family:var(--sans);font-size:9px;letter-spacing:.24em;color:var(--muted);margin-bottom:12px}
-.section-head .hint{color:var(--muted);font-size:9.5px;letter-spacing:.16em;text-transform:uppercase}
-.kpis{margin-top:-30px;gap:0;border:1px solid var(--line);border-radius:18px;overflow:hidden;
-  backdrop-filter:blur(12px);background:rgba(5,5,5,.72)}
-.kpi{background:transparent;border:0;border-right:1px solid var(--line);border-radius:0;
-  box-shadow:none;padding:20px 22px}
-.kpi:last-child{border-right:0}
-.kpi .value{font-family:var(--serif);font-weight:400;font-size:clamp(26px,2.6vw,38px);line-height:1}
-.kpi .label{color:var(--muted);font-size:9.5px;letter-spacing:.14em;text-transform:uppercase;margin-top:8px}
-.kpi>div:first-child{opacity:.5}
-.card{background:linear-gradient(165deg,rgba(255,255,255,.045),rgba(255,255,255,.012));
-  border:1px solid var(--line);border-radius:var(--radius);box-shadow:0 28px 70px rgba(0,0,0,.3);
-  backdrop-filter:blur(10px)}
-.grid-2,.grid-3{gap:18px}
-.prose p{color:#c9c5bc;font-size:14.5px;line-height:1.95}
-.notice{background:rgba(201,164,107,.08);border:1px solid rgba(201,164,107,.22);color:#d8b77e;border-radius:12px}
-.notice b{color:#e8cf9f}
-.area{background:rgba(255,255,255,.025);border:1px solid var(--line);border-radius:18px;
-  transition:transform .5s cubic-bezier(.2,.7,.2,1),border-color .5s,background .5s}
-.area:hover{transform:translateY(-5px);border-color:rgba(243,239,230,.32);background:rgba(255,255,255,.045);
-  box-shadow:0 28px 60px rgba(0,0,0,.36)}
-.area h3{font-family:var(--serif);font-weight:400;font-size:21px;letter-spacing:-.01em}
-.area p{color:#b8b3aa;font-size:13px;line-height:1.85}
-.work{border-bottom:1px solid rgba(243,239,230,.09);grid-template-columns:42px 1fr;gap:16px;padding:18px 0}
-.work .rank{width:42px;height:42px;border-radius:50%;background:transparent;border:1px solid var(--line);
-  color:var(--muted);font-family:var(--serif);font-weight:400;font-size:13px}
-.work h3{font-family:var(--serif);font-weight:400;font-size:19px;line-height:1.4}
-.work p{color:var(--muted);font-size:11.5px;line-height:1.75}
-.work .venue{color:#b9d6cb}
-.tag{background:transparent;border:1px solid var(--line);color:var(--muted);font-weight:500;
-  font-size:9.5px;letter-spacing:.05em;border-radius:999px}
-.tag.green{color:#b9d6cb;border-color:rgba(159,196,181,.28)}
-.tag.warm{color:#d8b77e;border-color:rgba(201,164,107,.28)}
-.chart{height:190px}
-.col .count,.col .year{color:var(--muted)}
-.bar{background:rgba(255,255,255,.06)}
-.seg.rep{background:linear-gradient(180deg,#f3efe6,#a9a49a)}
-.seg.ext{background:linear-gradient(180deg,#c9a46b,#7d6542)}
-.legend{color:var(--muted);font-size:10px;letter-spacing:.08em}
-.track{background:rgba(255,255,255,.06)}
-.fill{background:linear-gradient(90deg,#c9a46b,#f3efe6)}
-.venue-name,.venue-count{color:var(--muted);font-size:11px}
-.web-item{background:rgba(255,255,255,.025);border:1px solid var(--line);border-radius:16px}
-.web-item h3{font-family:var(--serif);font-weight:400;font-size:18px;line-height:1.45}
-.web-item h3 a{color:var(--ink)}
-.web-item p{color:#b8b3aa;font-size:12.5px;line-height:1.8}
-.web-item .src{color:var(--muted);font-size:9.5px;letter-spacing:.04em}
-table{font-size:12px}
-th{color:var(--muted);font-size:9px;letter-spacing:.18em;border-bottom:1px solid var(--line)}
-td{border-bottom:1px solid rgba(243,239,230,.08);color:#d7d3ca}
-tbody tr:hover{background:rgba(255,255,255,.03)}
-td .sub{color:var(--muted);font-size:10.5px}
-summary{color:var(--muted);font-weight:500;font-size:10px;letter-spacing:.1em;text-transform:uppercase}
-.msg{border-left:0;border:1px solid var(--line);border-radius:18px;background:rgba(255,255,255,.025);
-  color:#c9c5bc;font-size:14px;line-height:1.95;padding:24px 28px;position:relative}
-.msg::before{content:"“";font-family:var(--serif);font-size:56px;line-height:1;color:var(--warm);
-  opacity:.45;position:absolute;left:16px;top:8px}
-.footer{margin-top:90px;border-top:1px solid var(--line);color:var(--muted);font-size:10px;
-  letter-spacing:.06em;line-height:1.9;padding-top:26px}
-.footer a{color:var(--ink)}
-.empty{color:var(--muted)}
-.report-body{font-size:14.5px;line-height:1.95;color:#c9c5bc}
-.report-body h3,.report-body h4,.report-body h5{font-family:var(--serif);font-weight:400;
-  color:var(--ink);letter-spacing:-.01em;line-height:1.35;margin:30px 0 12px}
-.report-body h3:first-child,.report-body h4:first-child{margin-top:0}
-.report-body p{margin:0 0 15px}
-.report-body strong{color:var(--ink);font-weight:600}
-.report-body a{color:#d8b77e;border-bottom:1px solid rgba(201,164,107,.35)}
-.report-body a:hover{border-bottom-color:#d8b77e}
-.report-body ul,.report-body ol{padding-left:22px;margin:0 0 16px}
-.report-body li{margin:7px 0}
-.report-body sup.fn a{color:var(--warm);border:0;font-size:.75em;margin-left:2px}
-.report-body .report-footnotes{margin-top:10px;font-size:11.5px;color:var(--muted)}
-.report-body code{background:rgba(255,255,255,.06);padding:2px 6px;border-radius:4px;font-size:.9em}
-.report-actions{display:flex;gap:10px;flex-wrap:wrap;margin:28px 0 0!important;
-  padding-top:20px;border-top:1px solid var(--line)}
-.report-body .report-actions a{border-bottom:0;color:var(--ink)}
-.hero-scroll{position:absolute;left:clamp(16px,4vw,34px);bottom:30px;display:flex;align-items:center;gap:12px;
-  font-size:9px;letter-spacing:.3em;text-transform:uppercase;color:var(--muted);z-index:2}
-.hero-scroll i{display:block;width:58px;height:1px;background:linear-gradient(90deg,var(--muted),transparent);
-  transform-origin:left;animation:scrollLine 2.8s ease-in-out infinite}
-.hero-scroll::before{content:"";display:block;width:1px;height:36px;
-  background:linear-gradient(180deg,transparent,var(--muted));animation:scrollDrop 2.8s ease-in-out infinite}
-.split-title .char{display:inline-block;opacity:0;transform:translateY(1.05em);
-  animation:charRise 1s cubic-bezier(.19,1,.22,1) forwards;animation-delay:calc(var(--i)*70ms)}
-@keyframes charRise{to{opacity:1;transform:translateY(0)}}
-@keyframes orbDrift{from{transform:translate3d(0,0,0) scale(1)}to{transform:translate3d(-4vw,3vw,0) scale(1.08)}}
-@keyframes scrollLine{0%,100%{transform:scaleX(.3);opacity:.4}50%{transform:scaleX(1);opacity:1}}
-@keyframes scrollDrop{0%{transform:scaleY(.2);opacity:.2}50%{transform:scaleY(1);opacity:1}100%{transform:scaleY(.2);opacity:.2}}
-@supports(animation-timeline:view()){
-  .section{animation:sectionRise both;animation-timeline:view();animation-range:entry 4% cover 26%}
-  .kpi{animation:kpiRise both;animation-timeline:view();animation-range:entry 0% cover 30%}
-}
-@keyframes sectionRise{from{opacity:0;transform:translateY(34px)}to{opacity:1;transform:none}}
-@keyframes kpiRise{from{opacity:0;transform:translateY(18px)}to{opacity:1;transform:none}}
-@media(max-width:900px){
-  .hero{min-height:88svh;padding-top:120px}
-  .hero .wrap{grid-template-columns:1fr;gap:34px;align-items:start}
-  .hero h1{font-size:clamp(46px,13vw,76px)}
-  .nav{gap:12px;font-size:9px}
-  .section{margin-top:64px}
-  .section-head h2{font-size:32px}
-}
-@media(prefers-reduced-motion:reduce){
-  *,*::before,*::after{animation-duration:.001ms!important;animation-iteration-count:1!important;
-    transition-duration:.001ms!important}
-  .section,.kpi{animation:none}
-}
-@media print{
-  body{background:#fff;color:#111}
-  body::before,.topbar,.actions,.footer{display:none}
-  .hero{min-height:auto;color:#111;background:#fff;border-bottom:2px solid #111;padding:20px 0}
-  .hero .affiliation,.hero .tagline,.eyebrow,.kpi .label,.prose p,.area p,.work p,
-  .report-body,.report-body p,.report-body li,.report-body .report-footnotes{color:#333}
-  .report-body h3,.report-body h4,.report-body h5,.report-body strong{color:#111}
-  .card,.kpi,.area{box-shadow:none;border-color:#ddd;background:#fff}
-  .hero-scroll{display:none}
-  .section,.kpi{opacity:1!important;transform:none!important;animation:none!important}
 }
 
 """
@@ -1904,8 +1713,13 @@ def _paper_table(papers: list[dict[str, Any]], limit: int = 0) -> str:
     rows = []
     selected = papers if limit <= 0 else papers[:limit]
     for paper in selected:
-        title = _esc(paper.get("title"))
+        raw_title = str(paper.get("title") or "").strip()
         url = _safe_http_url(paper.get("url"))
+        if not raw_title or is_weak_title(raw_title):
+            title = '<span class="muted">标题待补充</span>'
+            url = ""
+        else:
+            title = _esc(raw_title)
         if url:
             title = f'<a href="{_esc(url)}" target="_blank" rel="noopener noreferrer">{title}</a>'
         badges = []
@@ -2001,10 +1815,15 @@ def _render_selected_works(
     if not works:
         return '<div class="empty">暂无代表性论文。</div>'
     blocks = []
-    for index, work in enumerate(works, 1):
+    index = 0
+    for work in works:
         paper = _resolve_work_paper(str(work.get("title") or ""), papers) or {}
+        raw_title = str(paper.get("title") or work.get("title") or "").strip()
+        if not raw_title or is_weak_title(raw_title):
+            continue
+        index += 1
         url = _safe_http_url(paper.get("url"))
-        title = _esc(work.get("title"))
+        title = _esc(raw_title)
         if url:
             title = f'<a href="{_esc(url)}" target="_blank" rel="noopener noreferrer">{title}</a>'
         bits = []
@@ -2020,7 +1839,7 @@ def _render_selected_works(
             f'<div class="work"><div class="rank">{index:02d}</div>'
             f'<div><h3>{title}</h3><p>{meta}</p></div></div>'
         )
-    return "".join(blocks)
+    return "".join(blocks) or '<div class="empty">暂无代表性论文。</div>'
 
 
 def _render_web_highlights(content: dict[str, Any], web: dict[str, Any]) -> str:
@@ -2240,6 +2059,61 @@ def _render_bohrium(materials: dict[str, Any]) -> str:
     )
 
 
+_VERSION_KIND_LABELS = {
+    "initial": "初始版本",
+    "edit": "人工编辑",
+    "ai": "AI 协同",
+    "restore": "版本恢复",
+    "suggestion": "修改建议",
+}
+
+
+def _version_changes_html(
+    teacher: str, materials: dict[str, Any]
+) -> tuple[str, list[dict[str, Any]]]:
+    """读取报告版本历史，生成主页上的“最新改动”区块。"""
+    try:
+        root = Path(str(materials.get("root") or ".")).expanduser().resolve()
+        store = ReportVersionStore(root / "runtime" / "reports" / "versions.db")
+        versions = store.list(teacher, limit=6)
+        if not versions:
+            report_path = root / "output" / f"{teacher}_final_report.md"
+            if report_path.is_file():
+                store.ensure_initialized(
+                    teacher,
+                    report_path.read_text(encoding="utf-8", errors="replace"),
+                    author="system",
+                )
+                versions = store.list(teacher, limit=6)
+    except Exception:
+        return "", []
+    if not versions:
+        return "", []
+    items = []
+    for item in versions[:5]:
+        kind = _VERSION_KIND_LABELS.get(
+            str(item.get("kind") or ""), str(item.get("kind") or "编辑")
+        )
+        created = str(item.get("created_at") or "").replace("T", " ")[:16]
+        message = str(item.get("message") or "—").strip()
+        items.append(
+            '<li class="version-item">'
+            f'<div class="version-top"><b class="version-num">v{int(item.get("version") or 0)}</b>'
+            f'<span class="version-kind">{_esc(kind)}</span>'
+            f'<span class="version-meta">{_esc(created)} · {_esc(item.get("author") or "—")}</span></div>'
+            f'<p class="version-message">{_esc(message)}</p></li>'
+        )
+    block = (
+        '<section class="section" id="changes">'
+        '<div class="section-head"><h2>最新改动</h2>'
+        f'<span class="hint">报告版本历史 · 最近 {len(versions[:5])} 次</span></div>'
+        '<div class="card"><ul class="version-list">'
+        + "".join(items)
+        + "</ul></div></section>"
+    )
+    return block, versions
+
+
 def render_homepage(
     teacher: str,
     materials: dict[str, Any],
@@ -2264,8 +2138,8 @@ def render_homepage(
     citation_sum = stats.get("citation_sum")
     h_index = stats.get("h_index") or stats.get("bohrium_h_index")
     affiliation = str(
-        payload.get("department")
-        or materials.get("department")
+        materials.get("department")
+        or payload.get("department")
         or content.get("affiliation")
         or materials.get("affiliation")
         or ""
@@ -2297,6 +2171,7 @@ def render_homepage(
             + "</a>"
         )
     report_nav_href = "#report" if report_html else report_url
+    changes_block, versions = _version_changes_html(teacher, materials)
 
     nav_items = (
         [
@@ -2306,6 +2181,7 @@ def render_homepage(
             ("公开信息", "#web"),
             ("论文清单", "#papers"),
             ("官方报告", report_nav_href),
+            ("GitHub", "https://github.com/Srusru6/Check-Mentor-finnal"),
         ]
         if not english
         else [
@@ -2315,13 +2191,20 @@ def render_homepage(
             ("Public info", "#web"),
             ("Publications", "#papers"),
             ("Official report", report_nav_href),
+            ("GitHub", "https://github.com/Srusru6/Check-Mentor-finnal"),
         ]
     )
+    if versions:
+        nav_items = list(nav_items)
+        nav_items.insert(
+            -2,
+            ("最新改动" if not english else "Recent changes", "#changes"),
+        )
     nav_parts = []
     for label, href in nav_items:
         link_attrs = (
             ' target="_blank" rel="noopener noreferrer"'
-            if href.startswith("/report/")
+            if href.startswith(("http://", "https://", "/report/"))
             else ""
         )
         nav_parts.append(
@@ -2365,9 +2248,9 @@ def render_homepage(
             '<section class="section"><div class="section-head"><h2>'
             + ("教授寄语" if not english else "Message to Students")
             + '</h2><span class="hint">'
-            + ("整理自教师提交的招生 / 研究方向说明" if not english else "From teacher-provided requirements")
+            + ("教师提交原文" if not english else "Verbatim teacher submission")
             + '</span></div><div class="card"><div class="msg">'
-            + _paragraphs(student_message)
+            + _report_markdown_to_html(student_message)
             + "</div></div></section>"
         )
 
@@ -2459,12 +2342,13 @@ def render_homepage(
       <p><b>{'主页生成' if not english else 'Generated'}</b> · {_esc(generated)}</p>
     </aside>
   </div>
-  <div class="hero-scroll"><i></i><span>Scroll to explore</span></div>
 </section>
 <main class="wrap">
   <div class="kpis">{''.join(kpis)}</div>
 
   <p class="notice"><b>{'非官方版本' if not english else 'Unofficial version'}：</b>{_esc(disclaimer)}</p>
+
+  {changes_block}
 
   <section class="section" id="about">
     <div class="section-head"><h2>{'关于' if not english else 'About'}</h2>
@@ -2529,7 +2413,8 @@ def render_homepage(
     <p>{_esc(disclaimer)}</p>
     <p>{'数据来源：教师提交材料 · 公开学术记录' + (' · 公开网络检索' if web.get('enabled') else '') if not english else 'Sources: teacher-submitted materials, public academic records' + (', public web research' if web.get('enabled') else '')}
     · {_esc(generated)} · <a href="{_esc(report_url)}">{'官方报告' if not english else 'Official report'}</a>
-    · <a href="{_esc(review_url)}">{'审核对比' if not english else 'Review'}</a></p>
+    · <a href="{_esc(review_url)}">{'审核对比' if not english else 'Review'}</a>
+    · <a href="https://github.com/Srusru6/Check-Mentor-finnal" target="_blank" rel="noopener">GitHub 开源地址</a></p>
   </footer>
 </main>
 </body>

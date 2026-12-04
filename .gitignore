@@ -42,6 +42,7 @@ output/
 data/
 runtime/
 workspace/
+backup_*/
 Downloads_md/
 chroma_db/
 *.log

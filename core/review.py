@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .ingestion import clean_teacher_text
 from .supplement import load_supplement_manifest
 
 SNAPSHOT_FILENAME = "submission_snapshot.json"
@@ -322,14 +323,19 @@ def _submission_from_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
         )
         if pub
     ]
+    requirements = str(snapshot.get("requirements") or "")
+    profile = str(snapshot.get("profile") or "")
     return {
         "available": True,
         "captured_at": snapshot.get("captured_at"),
         "source": str(snapshot.get("source") or ""),
         "teacher": str(snapshot.get("teacher") or ""),
         "institute": str(snapshot.get("institute") or ""),
-        "profile": str(snapshot.get("profile") or ""),
-        "requirements": str(snapshot.get("requirements") or ""),
+        "profile": clean_teacher_text(profile, mode="profile"),
+        "requirements": clean_teacher_text(requirements, mode="all"),
+        "requirements_text": clean_teacher_text(requirements, mode="requirements"),
+        "teacher_message": clean_teacher_text(requirements, mode="message")
+        or clean_teacher_text(profile, mode="message"),
         "publications": publications,
         "files": [str(item) for item in snapshot.get("files") or []],
         "notes": str(snapshot.get("notes") or ""),
@@ -386,7 +392,9 @@ def _submission_from_workspace(teacher: str, data_root: Path) -> dict[str, Any]:
         "teacher": teacher,
         "institute": "",
         "profile": "",
-        "requirements": requirements,
+        "requirements": clean_teacher_text(requirements, mode="all"),
+        "requirements_text": clean_teacher_text(requirements, mode="requirements"),
+        "teacher_message": clean_teacher_text(requirements, mode="message"),
         "publications": publications,
         "files": files,
         "notes": "此数据在提交快照功能上线前生成，论文重要性说明与教师自述可能缺失。",
@@ -427,6 +435,68 @@ def _supplement_publications(data_root: Path) -> tuple[list[dict[str, Any]], int
     return items, target
 
 
+def _enrich_submission_publication_titles(
+    submission: dict[str, Any], data_root: Path
+) -> None:
+    """用 repaired metadata / catalog 修正快照中的 DOI 式占位标题。"""
+    from .title_repair import is_weak_title, normalize_title_text
+
+    by_doi: dict[str, str] = {}
+    by_pdf: dict[str, dict[str, str]] = {}
+    metadata = _load_json(data_root / "metadata_items.json")
+    for filename, info in (
+        metadata.items() if isinstance(metadata, dict) else []
+    ):
+        if not isinstance(info, dict):
+            continue
+        title = normalize_title_text(info.get("title"))
+        doi = str(info.get("doi") or "").strip()
+        if not title or is_weak_title(title):
+            continue
+        if doi:
+            by_doi.setdefault(doi.lower(), title)
+        by_pdf.setdefault(
+            Path(str(filename)).stem.lower(),
+            {"title": title, "doi": doi},
+        )
+    catalog = _load_json(data_root / "publication_catalog.json")
+    for paper in (catalog.get("papers") or []) if isinstance(catalog, dict) else []:
+        if not isinstance(paper, dict):
+            continue
+        title = normalize_title_text(paper.get("title"))
+        doi = str(paper.get("doi") or "").strip()
+        if doi and title and not is_weak_title(title):
+            by_doi.setdefault(doi.lower(), title)
+    manifest = _load_json(data_root / "ingestion_manifest.json")
+    by_source: dict[str, dict[str, str]] = {}
+    for record in (
+        manifest.get("papers") or [] if isinstance(manifest, dict) else []
+    ):
+        if not isinstance(record, dict):
+            continue
+        source = Path(str(record.get("source") or "")).name.lower()
+        info = by_pdf.get(str(record.get("stem") or "").lower())
+        if source and info:
+            by_source[source] = info
+    for pub in submission.get("publications") or []:
+        if not isinstance(pub, dict):
+            continue
+        if not is_weak_title(pub.get("title")):
+            continue
+        doi = str(pub.get("doi") or "").strip().lower()
+        title = by_doi.get(doi, "") if doi else ""
+        info: dict[str, str] | None = None
+        if not title:
+            pdf_name = Path(str(pub.get("pdf") or "")).name.lower()
+            info = by_source.get(pdf_name)
+            if info:
+                title = info.get("title", "")
+        if title:
+            pub["title"] = title
+            if info and not str(pub.get("doi") or "").strip() and info.get("doi"):
+                pub["doi"] = info["doi"]
+
+
 def load_submission(teacher: str, workspace_root: str | Path) -> dict[str, Any]:
     root = Path(workspace_root)
     data_root = root / "data" / teacher
@@ -452,6 +522,18 @@ def load_submission(teacher: str, workspace_root: str | Path) -> dict[str, Any]:
             submission["requirements"] = fallback["requirements"]
         if not submission["files"]:
             submission["files"] = fallback["files"]
+    if not submission.get("requirements_text"):
+        submission["requirements_text"] = clean_teacher_text(
+            submission.get("requirements"), mode="requirements"
+        ) or str(submission.get("requirements") or "")
+    if not submission.get("teacher_message"):
+        submission["teacher_message"] = clean_teacher_text(
+            submission.get("requirements"), mode="message"
+        )
+    try:
+        _enrich_submission_publication_titles(submission, data_root)
+    except Exception:
+        pass
     supplements, supplement_target = _supplement_publications(
         root / "data" / teacher
     )
@@ -513,9 +595,12 @@ def build_review(teacher: str, workspace_root: str | Path) -> dict[str, Any]:
         for pub in publications + supplements
         if normalize_doi(str(pub.get("doi") or ""))
     }
+    requirement_text = (
+        submission.get("requirements_text") or submission["requirements"]
+    )
     requirements = [
         _requirement_check(line, report_norm)
-        for line in _split_requirement_lines(submission["requirements"])
+        for line in _split_requirement_lines(requirement_text)
     ]
 
     covered_papers = sum(1 for pub in publications if pub["covered"])

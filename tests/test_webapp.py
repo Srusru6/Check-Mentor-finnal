@@ -62,6 +62,44 @@ def test_list_teachers_uses_department_directory(tmp_path: Path):
     assert item["affiliation"] == "理论物理研究所"
 
 
+def test_list_teachers_prefers_submitted_institute_and_normalizes(tmp_path: Path):
+    _seed_teacher(tmp_path, "李老师")
+    data_root = tmp_path / "data" / "李老师"
+    (data_root / "submission_snapshot.json").write_text(
+        json.dumps({"institute": "光学所"}, ensure_ascii=False), encoding="utf-8"
+    )
+    (tmp_path / "mnote.txt").write_text(
+        "李老师\t理论物理研究所\n", encoding="utf-8"
+    )
+
+    item = next(
+        entry for entry in webapp.list_teachers(tmp_path)
+        if entry["name"] == "李老师"
+    )
+
+    assert item["department"] == "现代光学研究所"
+    assert item["affiliation"] == "现代光学研究所"
+
+
+def test_list_teachers_falls_back_to_directory_for_generic_institute(tmp_path: Path):
+    _seed_teacher(tmp_path, "李老师")
+    data_root = tmp_path / "data" / "李老师"
+    (data_root / "submission_snapshot.json").write_text(
+        json.dumps({"institute": "北京大学物理学院"}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (tmp_path / "mnote.txt").write_text(
+        "李老师\t理论物理研究所\n", encoding="utf-8"
+    )
+
+    item = next(
+        entry for entry in webapp.list_teachers(tmp_path)
+        if entry["name"] == "李老师"
+    )
+
+    assert item["department"] == "理论物理研究所"
+
+
 def _fake_run_pdf_report(*, input_path, teacher, workspace_root, **kwargs):
     root = Path(workspace_root)
     name = teacher or "自动老师"
@@ -96,15 +134,30 @@ def test_index_health_and_empty_teacher_list(tmp_path):
     with TestClient(app) as client:
         index = client.get("/")
         assert index.status_code == 200
-        assert "学术画像报告服务" in index.text
         assert "<script src=" not in index.text
-        assert "处理队列" in index.text
-        assert 'id="queue-body"' in index.text
-        assert "批量提交" in index.text
-        assert 'id="change-form"' not in index.text
-        assert "导师主页" in index.text
+        assert "导师主页与学术画像" in index.text
         assert 'id="home-grid"' in index.text
         assert "重建全部主页" in index.text
+        assert 'id="upload-form"' not in index.text
+        assert 'id="queue-body"' not in index.text
+        assert 'id="teacher-body"' not in index.text
+        assert 'id="change-form"' not in index.text
+        assert "Srusru6/Check-Mentor-finnal" in index.text
+
+        upload = client.get("/upload")
+        assert upload.status_code == 200
+        assert "上传与生成" in upload.text
+        assert "处理队列" in upload.text
+        assert 'id="queue-body"' in upload.text
+        assert "批量提交" in upload.text
+        assert 'id="upload-form"' in upload.text
+        assert 'id="home-grid"' not in upload.text
+
+        review = client.get("/review")
+        assert review.status_code == 200
+        assert "审核工作台" in review.text
+        assert 'id="teacher-body"' in review.text
+        assert 'id="queue-body"' not in review.text
 
         health = client.get("/healthz").json()
         assert health["status"] == "ok"
@@ -192,6 +245,34 @@ def test_upload_runs_background_job(tmp_path, monkeypatch):
 
         teachers = client.get("/api/teachers").json()["teachers"]
         assert any(item["name"] == "李老师" for item in teachers)
+
+
+def test_upload_auto_generates_homepage(tmp_path, monkeypatch):
+    monkeypatch.setattr(webapp, "run_pdf_report", _fake_run_pdf_report)
+    monkeypatch.setenv("CHECK_MENTOR_AUTO_HOMEPAGE", "1")
+    calls = []
+
+    def fake_build_homepage(teacher, workspace_root=None, **kwargs):
+        calls.append(teacher)
+        target = Path(workspace_root) / "output" / f"{teacher}_homepage.html"
+        target.write_text("<html><body>自动主页</body></html>", encoding="utf-8")
+        return target
+
+    monkeypatch.setattr(webapp, "build_homepage", fake_build_homepage)
+    app = webapp.create_app(tmp_path)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/analyze",
+            files={"files": ("submission.pdf", b"%PDF-1.4 demo", "application/pdf")},
+            data={"teacher": "李老师"},
+        )
+        assert response.status_code == 202
+        done = _wait_for_job(client, response.json()["id"])
+
+        assert done["status"] == "success"
+        assert calls == ["李老师"]
+        assert (tmp_path / "output" / "李老师_homepage.html").is_file()
 
 
 def test_homepage_job_generates_unofficial_page(tmp_path, monkeypatch):
@@ -366,7 +447,9 @@ def test_review_page_shows_submission_vs_report(tmp_path, monkeypatch):
         assert "10.1234/p1" in page.text
         assert "代表工作" in page.text
         assert "可能未覆盖" in page.text
-        assert "一键生成报告" in page.text
+        assert "阅读模式" in page.text
+        assert "编辑报告" in page.text
+        assert "一键生成报告" not in page.text
 
         listing = client.get("/api/teachers").json()["teachers"]
         teacher = next(item for item in listing if item["name"] == "张老师")
@@ -374,21 +457,111 @@ def test_review_page_shows_submission_vs_report(tmp_path, monkeypatch):
         assert teacher["review_url"] == "/review/%E5%BC%A0%E8%80%81%E5%B8%88"
 
 
-def test_review_dark_theme_covers_forms_and_report_blocks(tmp_path, monkeypatch):
-    monkeypatch.delenv("CHECK_MENTOR_API_TOKEN", raising=False)
-    _seed_snapshot(tmp_path, "暗色老师")
+def test_report_editor_and_version_history(tmp_path):
+    _seed_snapshot(tmp_path, "编辑老师")
     app = webapp.create_app(tmp_path)
 
     with TestClient(app) as client:
-        page = client.get("/review/暗色老师")
+        page = client.get("/report/编辑老师/edit")
+        assert page.status_code == 200
+        assert "保存新版本" in page.text
+        assert "AI 协同修改" in page.text
+        assert "下载 Skill" in page.text
+
+        versions = client.get("/api/reports/编辑老师/versions").json()
+        assert versions["latest_version"] == 1
+        latest = versions["latest_version"]
+
+        saved = client.post(
+            "/api/reports/编辑老师/versions",
+            json={
+                "content": "# 新报告\n\n## 一、核心研究贡献\n\n更新后的正文。\n",
+                "message": "测试修改",
+                "base_version": latest,
+            },
+        )
+        assert saved.status_code == 201
+        assert saved.json()["version"] == 2
+        assert saved.json()["author"] == "local"
+
+        history = client.get("/api/reports/编辑老师/versions").json()
+        assert history["latest_version"] == 2
+        assert len(history["versions"]) == 2
+
+        restored = client.post(
+            "/api/reports/编辑老师/versions/1/restore",
+            json={"message": "回退测试"},
+        )
+        assert restored.status_code == 201
+        assert restored.json()["version"] == 3
+        report = (tmp_path / "output" / "编辑老师_final_report.md").read_text(
+            encoding="utf-8"
+        )
+        assert "研究方向" in report
+
+        skill = client.get("/api/teachers/编辑老师/skill")
+        assert skill.status_code == 200
+        assert skill.headers["content-type"].startswith("application/zip")
+        assert skill.content[:2] == b"PK"
+
+        admin_page = client.get("/admin/users")
+        assert admin_page.status_code == 200
+        created = client.post(
+            "/api/admin/users",
+            json={
+                "username": "reviewer2",
+                "password": "a-strong-password-2026",
+                "role": "editor",
+            },
+        )
+        assert created.status_code == 201
+        assert created.json()["can_edit"] is True
+        users = client.get("/api/admin/users").json()["users"]
+        assert any(
+            item["username"] == "reviewer2" and item["can_edit"]
+            for item in users
+        )
+
+
+def test_version_save_rejects_stale_base_version(tmp_path):
+    _seed_snapshot(tmp_path, "冲突老师")
+    app = webapp.create_app(tmp_path)
+
+    with TestClient(app) as client:
+        first = client.post(
+            "/api/reports/冲突老师/versions",
+            json={
+                "content": "# 新报告\n\n## 一、核心研究贡献\n\n第一次。\n",
+                "base_version": 1,
+            },
+        )
+        assert first.status_code == 201
+        stale = client.post(
+            "/api/reports/冲突老师/versions",
+            json={
+                "content": "# 新报告\n\n## 一、核心研究贡献\n\n第二次。\n",
+                "base_version": 1,
+            },
+        )
+        assert stale.status_code == 409
+
+
+def test_review_light_theme_covers_forms_and_report_blocks(tmp_path, monkeypatch):
+    monkeypatch.delenv("CHECK_MENTOR_API_TOKEN", raising=False)
+    _seed_snapshot(tmp_path, "浅色老师")
+    app = webapp.create_app(tmp_path)
+
+    with TestClient(app) as client:
+        page = client.get("/review/浅色老师")
         assert page.status_code == 200
         css = page.text
         assert ".comment-form input[type=text]" in css
         assert ".raw-report-text" in css
         assert ".change-block.old" in css
-        assert ".report-body blockquote{background:rgba(201,164,107,.06)" in css
-        assert ".report-body code{background:rgba(255,255,255,.06)" in css
-        assert ".pub.supplement{background:rgba(201,164,107,.06)" in css
+        assert ".change-block.old{background:#fdf1f2;border:1px solid #f3cfd5}" in css
+        assert ".change-block.new{background:#eefaf6;border:1px solid #cdeee4}" in css
+        assert "header.top{background:#fff" in css
+        assert "#050505" not in css
 
 
 def test_review_marks_supplemented_papers(tmp_path, monkeypatch):

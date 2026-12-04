@@ -11,10 +11,13 @@ from core.report_writer import (
     build_report_payload,
     citation_ids,
     clean_report_output,
+    extract_teacher_message,
+    finalize_report_with_teacher_text,
     include_uncited_references,
     render_reference_appendix,
     renumber_citations,
     strip_meta_discourse,
+    strip_teacher_message_section,
     teacher_display_name,
     writer_payload,
 )
@@ -412,6 +415,121 @@ def test_fallback_report_is_compliant_without_model(tmp_path):
     assert "招收有好奇心的本科生" in text
     assert "后续问题" not in text
     assert "项目建议" not in text
+
+
+def test_extract_teacher_message_prefers_explicit_section_verbatim():
+    text = (
+        "个人简介：研究拓扑物态。\n\n"
+        "## 导师寄语（对应网站栏目）\n\n"
+        "同学们好，欢迎加入课题组。\n\n"
+        "### 我们做什么\n\n"
+        "研究量子输运。\n\n"
+        "## 研究方向\n\n"
+        "拓扑物态。"
+    )
+
+    message = extract_teacher_message(text)
+
+    assert message.startswith("同学们好，欢迎加入课题组。")
+    assert "### 我们做什么" in message
+    assert "研究量子输运。" in message
+    assert "拓扑物态。" not in message
+
+
+def test_extract_teacher_message_falls_back_to_last_student_block():
+    text = (
+        "我的课题组研究量子材料。\n\n"
+        "欢迎本科生加入课题组。希望你保持好奇心，乐于动手实验。"
+    )
+
+    message = extract_teacher_message(text)
+
+    assert message == "欢迎本科生加入课题组。希望你保持好奇心，乐于动手实验。"
+
+
+def test_extract_teacher_message_ignores_biography_with_generic_words():
+    bio = (
+        "肖立新，日本东京大学博士毕业，现为北京大学物理学院二级教授、博士生导师。"
+        "长期从事光电功能材料研究，主持多项国家自然科学基金，申请专利十余项。"
+        "2020 年加入北京大学物理学院。"
+    )
+
+    assert extract_teacher_message(bio) == ""
+
+
+def test_strip_teacher_message_section_removes_model_rewrite():
+    report = (
+        "# 报告\n\n"
+        "## 一、核心研究贡献\n\n正文。\n\n"
+        "## 二、领域前沿与热点问题\n\n正文。\n\n"
+        "## 三、教授寄语\n\n模型改写后的寄语。\n"
+    )
+
+    cleaned = strip_teacher_message_section(report)
+
+    assert "教授寄语" not in cleaned
+    assert "模型改写后的寄语" not in cleaned
+    assert "核心研究贡献" in cleaned
+
+
+def test_finalize_report_uses_verbatim_message_and_appends_original():
+    report = (
+        "# 报告\n\n"
+        "## 一、核心研究贡献\n\n正文。\n\n"
+        "## 二、领域前沿与热点问题\n\n正文。\n\n"
+        "## 三、教授寄语\n\n模型改写后的寄语。\n\n"
+        "## 参考文献\n\n[^1]: 文献。\n"
+    )
+    original = "## 导师寄语\n\n同学们好，这是老师提交的原文寄语。"
+    payload = {
+        "teacher_requirements": original,
+        "profile": "",
+        "original_submission": original,
+    }
+
+    finalized = finalize_report_with_teacher_text(report, payload, "Chinese")
+
+    assert finalized.count("## 三、教授寄语") == 1
+    assert "模型改写后的寄语" not in finalized
+    assert "同学们好，这是老师提交的原文寄语。" in finalized
+    assert "## 附录：教师提交原文" in finalized
+    assert finalized.index("## 三、教授寄语") < finalized.index("## 参考文献")
+    assert finalized.index("## 参考文献") < finalized.index("## 附录：教师提交原文")
+    assert finalized.rstrip().endswith("同学们好，这是老师提交的原文寄语。")
+
+
+def test_finalize_report_appendix_strips_internal_notes():
+    report = "# 报告\n\n## 一、核心研究贡献\n\n正文。\n"
+    original = (
+        "## 导师寄语\n\n同学们好，欢迎加入课题组。\n\n"
+        "## 导师备注\n\n我是帮老师提交材料的学生，邮箱 student@example.com。"
+    )
+    payload = {
+        "teacher_requirements": original,
+        "profile": "",
+        "original_submission": original,
+    }
+
+    finalized = finalize_report_with_teacher_text(report, payload, "Chinese")
+
+    assert "## 附录：教师提交原文" in finalized
+    assert "同学们好，欢迎加入课题组。" in finalized
+    assert "导师备注" not in finalized
+    assert "student@example.com" not in finalized
+
+
+def test_finalize_report_skips_placeholder_appendix():
+    report = "# 报告\n\n## 一、核心研究贡献\n\n正文。\n"
+    payload = {
+        "teacher_requirements": "## 导师备注\n\n初次建立",
+        "profile": "",
+        "original_submission": "## 导师备注\n\n初次建立",
+    }
+
+    finalized = finalize_report_with_teacher_text(report, payload, "Chinese")
+
+    assert "## 附录：教师提交原文" not in finalized
+    assert "## 三、教授寄语" not in finalized
 
 
 def test_teacher_display_name_adds_honorific():

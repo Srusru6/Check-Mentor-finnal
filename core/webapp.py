@@ -67,15 +67,22 @@ from .dashboard import build_dashboard
 from .homepage import (
     HOMEPAGE_CONTENT_FILENAME,
     HOMEPAGE_SUFFIX,
+    SCHEMA_VERSION as HOMEPAGE_SCHEMA_VERSION,
     build_homepage,
     list_homepage_teachers,
 )
-from .review import SNAPSHOT_FILENAME, build_review
+from .report_versions import ReportVersionStore
+from .review import SNAPSHOT_FILENAME, build_review, load_submission
 from .review_changes import ReviewChangeError, ReviewChangeStore
 from .review_comments import ReviewCommentStore
 from .report_writer import teacher_display_name
+from .teacher_skill import build_skill_context, build_teacher_skill
+from .title_repair import is_weak_title, normalize_title_text
 from .teacher_delete import delete_teacher_profile
-from .teacher_departments import load_teacher_departments
+from .teacher_departments import (
+    load_teacher_departments,
+    resolve_teacher_department,
+)
 from .teacher_status import TeacherStatusStore
 
 logger = logging.getLogger("check_mentor.web")
@@ -406,6 +413,7 @@ class Settings:
     allow_api_token: bool
     reviews: ReviewCommentStore
     changes: ReviewChangeStore
+    versions: ReportVersionStore
     teacher_status: TeacherStatusStore
     reviewer_enabled: bool = False
     reviewer_username: str = "reviewer"
@@ -519,8 +527,8 @@ def _is_reviewer(user: Any) -> bool:
     return bool(user is not None and getattr(user, "review_only", False))
 
 
-# 共享审核账号只能访问报告、主页、Dashboard、对比页与审核意见/修改建议接口。
-_REVIEWER_GET_EXACT = {"/", "/api/teachers"}
+# 共享审核账号只能访问首页、审核列表、报告、主页、Dashboard、对比页与审核接口。
+_REVIEWER_GET_EXACT = {"/", "/review", "/api/teachers"}
 _REVIEWER_GET_PREFIXES = (
     "/review/",
     "/report/",
@@ -541,6 +549,47 @@ def _reviewer_allowed(method: str, path: str) -> bool:
     return False
 
 
+# 审核编辑：可浏览与编辑报告，但不能上传、生成或管理账号。
+_EDITOR_GET_EXACT = {"/", "/review", "/api/teachers"}
+_EDITOR_GET_PREFIXES = (
+    "/review/",
+    "/report/",
+    "/home/",
+    "/dashboard/",
+    "/api/reviews/",
+    "/api/reports/",
+    "/api/teachers/",
+)
+_EDITOR_POST_EXACT = {"/logout"}
+_EDITOR_POST_PREFIXES = ("/api/reviews/", "/api/reports/")
+
+
+def _editor_allowed(method: str, path: str) -> bool:
+    method = method.upper()
+    if method in ("GET", "HEAD"):
+        return path in _EDITOR_GET_EXACT or path.startswith(_EDITOR_GET_PREFIXES)
+    if method == "POST":
+        return path in _EDITOR_POST_EXACT or path.startswith(_EDITOR_POST_PREFIXES)
+    return False
+
+
+def _editor_forbidden(request: Request) -> Response:
+    if request.url.path.startswith("/api/"):
+        return JSONResponse(
+            {"detail": "审核编辑账号无权执行该操作"}, status_code=403
+        )
+    return HTMLResponse(
+        "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
+        "<title>403 · 无权限</title></head>"
+        "<body style='font-family:sans-serif;padding:40px;line-height:1.7'>"
+        "<h1>403 · 无权限</h1>"
+        "<p>审核编辑账号可以查看和修改报告、使用 AI 协同编辑与版本历史；"
+        "上传生成和账号管理仅限管理员。</p>"
+        "<p><a href='/'>返回首页</a></p></body></html>",
+        status_code=403,
+    )
+
+
 def _reviewer_forbidden(request: Request) -> Response:
     if request.url.path.startswith("/api/"):
         return JSONResponse(
@@ -559,9 +608,31 @@ def _reviewer_forbidden(request: Request) -> Response:
 
 def _role_label(user: Any) -> str:
     if _is_reviewer(user):
-        return "审核员"
+        return "只读审核员"
+    if bool(getattr(user, "can_edit", False)):
+        return "审核编辑"
     role = str(getattr(user, "role", "") or "")
     return {"admin": "管理员", "user": "用户"}.get(role, role)
+
+
+def _is_editor(user: Any) -> bool:
+    """可编辑报告的审核用户（不含只读审核员与管理员）。"""
+    return bool(
+        user is not None
+        and getattr(user, "can_edit", False)
+        and not _is_reviewer(user)
+        and getattr(user, "role", "") != "admin"
+    )
+
+
+def _can_edit_reports(request: Request, settings: Settings) -> bool:
+    user = getattr(request.state, "user", None)
+    return _is_admin(request, settings) or _is_editor(user)
+
+
+def _require_report_editor(request: Request) -> None:
+    if not _can_edit_reports(request, _settings(request)):
+        raise HTTPException(status_code=403, detail="需要审核编辑权限")
 
 
 def _is_admin(request: Request, settings: Settings) -> bool:
@@ -584,16 +655,19 @@ def _require_admin(
 
 
 def _is_staff(request: Request, settings: Settings) -> bool:
-    """审核员与管理员可以查看提交文件、上传记录。"""
-    return _is_reviewer(getattr(request.state, "user", None)) or _is_admin(
-        request, settings
+    """审核员、审核编辑与管理员可以查看提交文件、上传记录。"""
+    user = getattr(request.state, "user", None)
+    return (
+        _is_reviewer(user)
+        or _is_editor(user)
+        or _is_admin(request, settings)
     )
 
 
 def _require_staff(request: Request) -> None:
     if not _is_staff(request, _settings(request)):
         raise HTTPException(
-            status_code=403, detail="仅审核员和管理员可以查看上传文件与记录"
+            status_code=403, detail="仅审核人员和管理员可以查看上传文件与记录"
         )
 
 
@@ -628,6 +702,32 @@ def _paper_count(root: Path, teacher: str) -> int:
         return len(list(main_dir.glob("*.md")))
     except Exception:
         return 0
+
+
+_WEAK_RESEARCH_AREAS = {
+    "研究工作", "研究", "科研工作", "研究方向", "学术研究", "主要研究",
+    "其他", "暂无", "未分类",
+    "research", "research work", "research direction", "research directions",
+    "general", "other", "n/a", "none",
+}
+
+
+def _clean_research_areas(values: Any, limit: int = 4) -> list[str]:
+    """去掉“研究工作”这类占位标签，避免卡片上出现空泛的方向。"""
+    areas: list[str] = []
+    seen: set[str] = set()
+    for value in values or []:
+        text = re.sub(r"\s+", " ", str(value or "")).strip()
+        if not text or len(text) < 2:
+            continue
+        key = text.lower()
+        if key in seen or key in _WEAK_RESEARCH_AREAS:
+            continue
+        seen.add(key)
+        areas.append(text)
+        if len(areas) >= limit:
+            break
+    return areas
 
 
 def list_teachers(root: Path) -> list[dict[str, Any]]:
@@ -669,23 +769,28 @@ def list_teachers(root: Path) -> list[dict[str, Any]]:
         homepage = output_dir / f"{name}{HOMEPAGE_SUFFIX}"
         data_root = data_dir / name
         homepage_content = _load_json_file(data_root / HOMEPAGE_CONTENT_FILENAME)
+        snapshot = _load_json_file(data_root / "submission_snapshot.json")
+        catalog = _load_json_file(data_root / "publication_catalog.json")
+        catalog_author = (
+            catalog.get("author") if isinstance(catalog.get("author"), dict) else {}
+        )
         content = (
             homepage_content.get("content")
             if isinstance(homepage_content.get("content"), dict)
             else {}
         )
-        areas = [
-            str(item.get("name"))
-            for item in content.get("research_areas") or []
-            if isinstance(item, dict) and str(item.get("name") or "").strip()
-        ]
+        areas = _clean_research_areas(
+            [
+                item.get("name")
+                for item in content.get("research_areas") or []
+                if isinstance(item, dict)
+            ]
+        )
         if not areas:
             bohrium = _load_json_file(data_root / "bohrium_profile.json")
-            areas = [
-                str(item)
-                for item in bohrium.get("research_directions") or []
-                if str(item).strip()
-            ][:4]
+            areas = _clean_research_areas(
+                bohrium.get("research_directions") or []
+            )
         stamps = [
             path.stat().st_mtime
             for path in (
@@ -702,12 +807,19 @@ def list_teachers(root: Path) -> list[dict[str, Any]]:
             if stamps
             else None
         )
-        mapped_department = departments.get(name, "").strip()
-        affiliation = mapped_department or str(
+        raw_affiliation = str(
             content.get("affiliation")
             or homepage_content.get("affiliation")
             or ""
+        ).strip()
+        department = resolve_teacher_department(
+            name,
+            institute=str(snapshot.get("institute") or ""),
+            affiliation=raw_affiliation,
+            catalog_institutions=catalog_author.get("institutions") or [],
+            departments=departments,
         )
+        affiliation = department or raw_affiliation
         teachers.append(
             {
                 "name": name,
@@ -725,7 +837,7 @@ def list_teachers(root: Path) -> list[dict[str, Any]]:
                 "review_url": f"/review/{quote(name)}",
                 "tagline": str(content.get("tagline") or ""),
                 "affiliation": affiliation,
-                "department": mapped_department or affiliation,
+                "department": department,
                 "research_areas": areas[:4],
                 "homepage_source": str(homepage_content.get("source") or ""),
                 "homepage_generated_at": str(
@@ -1067,6 +1179,35 @@ async def _save_upload_file(
     return dest
 
 
+def _auto_homepage_enabled() -> bool:
+    raw = os.getenv("CHECK_MENTOR_AUTO_HOMEPAGE", "").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def _build_homepage_after_report(
+    settings: Settings, teacher: str | None, language: str
+) -> tuple[str | None, str]:
+    """报告完成后自动生成最新版非官方主页；失败只记录，不阻断报告任务。"""
+    name = str(teacher or "").strip()
+    if not _auto_homepage_enabled() or not name:
+        return None, ""
+    if not (settings.workspace / "data" / name).is_dir():
+        return None, ""
+    try:
+        path = build_homepage(
+            name,
+            workspace_root=settings.workspace,
+            refresh=True,
+            include_web=True,
+            language=language,
+            use_llm=True,
+        )
+        return str(path), ""
+    except Exception as exc:  # 主页失败不应让报告任务失败
+        logger.exception("Homepage generation after report failed: %s", name)
+        return None, str(exc)[:500]
+
+
 def _run_job(
     settings: Settings,
     job_id: str,
@@ -1106,6 +1247,13 @@ def _run_job(
                 test_mode=test_mode,
                 output_language=language,
             )
+            homepage, homepage_error = _build_homepage_after_report(
+                settings, summary.get("teacher") or teacher, language
+            )
+            if homepage:
+                summary["homepage"] = homepage
+            if homepage_error:
+                summary["homepage_error"] = homepage_error
         else:
             if input_path is None:
                 raise ValueError("缺少待分析的上传文件")
@@ -1117,6 +1265,13 @@ def _run_job(
                 use_mineru=use_mineru,
                 output_language=language,
             )
+            homepage, homepage_error = _build_homepage_after_report(
+                settings, summary.get("teacher") or teacher, language
+            )
+            if homepage:
+                summary["homepage"] = homepage
+            if homepage_error:
+                summary["homepage_error"] = homepage_error
         settings.jobs.update(
             job_id,
             status="success",
@@ -1191,318 +1346,409 @@ def _enqueue_homepage_job(
 # 页面
 # ---------------------------------------------------------------------------
 
-_INDEX_CSS = """
-:root{--ink:#14203a;--muted:#64708a;--line:#e4e9f2;--bg:#f4f6fb;--card:#fff;
---accent:#3056d3;--green:#0e9f8a;--warm:#e08b2d;--danger:#c93c4b;
---radius:18px;--shadow:0 10px 30px rgba(20,32,58,.07)}
+_INDEX_CSS = """:root{
+  --ink:#162033;
+  --muted:#5f6b7f;
+  --line:#e2e6ee;
+  --bg:#f6f7fa;
+  --card:#ffffff;
+  --accent:#1f4e79;
+  --accent-2:#2f6f9f;
+  --accent-soft:#eef3f9;
+  --green:#166534;
+  --warm:#9a5b13;
+  --danger:#a12a2a;
+  --radius:14px;
+  --shadow:0 1px 2px rgba(16,24,40,.04),0 8px 24px rgba(16,24,40,.06);
+  --serif:"Noto Serif SC","Songti SC","STSong",Georgia,serif;
+  --sans:"Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans SC",sans-serif;
+}
 *{box-sizing:border-box}
 [hidden]{display:none!important}
-body{margin:0;background:var(--bg);color:var(--ink);line-height:1.6;
-font-family:"Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans SC",sans-serif}
-a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
-.hero{background:radial-gradient(1200px 400px at 15% -10%,#2c4bb3 0,transparent 60%),
-radial-gradient(900px 380px at 88% 0,#0e9f8a 0,transparent 52%),
-linear-gradient(135deg,#0f172a 0,#172554 100%);color:#fff;padding:46px clamp(20px,6vw,76px) 40px}
-.eyebrow{font-size:12px;letter-spacing:.22em;text-transform:uppercase;color:#9fb4ef;font-weight:700}
-.hero h1{margin:8px 0 6px;font-size:clamp(30px,4.4vw,46px)}
-.hero p{margin:0;color:#c8d6ff;max-width:760px}
-.hero .status{display:inline-flex;align-items:center;gap:8px;margin-top:16px;font-size:13px;color:#dbe4ff}
-.dot{width:9px;height:9px;border-radius:50%;background:#3cc7b0;box-shadow:0 0 0 4px rgba(60,199,176,.18)}
-main{max-width:1180px;margin:0 auto;padding:30px clamp(16px,4vw,34px) 60px}
-.grid{display:grid;grid-template-columns:1.05fr .95fr;gap:18px;align-items:start}
-.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
-padding:22px;box-shadow:var(--shadow)}
-.card h2{margin:0 0 4px;font-size:19px}.card .sub{color:var(--muted);font-size:13px;margin-bottom:16px}
-.drop{border:2px dashed #cbd6ee;border-radius:14px;padding:26px 18px;text-align:center;
-background:#f9fbff;cursor:pointer;transition:.15s ease}
-.drop:hover,.drop.drag{border-color:var(--accent);background:#f1f5ff}
-.drop b{display:block;font-size:15px;margin-bottom:4px}.drop span{color:var(--muted);font-size:13px}
-.field{display:grid;gap:6px;margin-top:14px}.field label{font-size:13px;color:var(--muted);font-weight:600}
-input[type=text],select{border:1px solid var(--line);border-radius:10px;padding:10px 12px;
-font:inherit;background:#fff;color:var(--ink);width:100%}
-input[type=text]:focus,select:focus{outline:2px solid rgba(48,86,211,.2);border-color:var(--accent)}
-.row{display:flex;gap:12px;flex-wrap:wrap;align-items:center}.row>*{flex:1;min-width:150px}
-.check{display:flex;gap:8px;align-items:center;color:var(--muted);font-size:13px;margin-top:14px}
-.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:11px 18px;
-border-radius:10px;border:0;background:var(--accent);color:#fff;font:inherit;font-weight:700;
-cursor:pointer;transition:.15s ease}.btn:hover{filter:brightness(1.08)}
-.btn:disabled{opacity:.55;cursor:not-allowed}.btn.ghost{background:#eef2ff;color:#2c4bb3}
-.btn.danger{background:#fde9ec;color:#a52332}
-.btn.small{padding:7px 12px;font-size:12.5px;border-radius:8px}
-.form-actions{margin-top:16px;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
-.job{margin-top:18px;border:1px solid var(--line);border-radius:14px;padding:16px;background:#fbfcff}
-.job[hidden]{display:none}.job-head{display:flex;justify-content:space-between;gap:12px;align-items:center}
-.pill{display:inline-block;padding:3px 10px;border-radius:999px;font-size:11.5px;font-weight:800;
-letter-spacing:.03em;background:#eef2ff;color:#3353c7}
-.pill.queued{background:#fdf1e2;color:#a46210}.pill.running{background:#e8f0ff;color:#2c4bb3}
-.pill.success{background:#e6f7f3;color:#0b7f6f}.pill.failed{background:#fde9ec;color:#a52332}
-.job h3{margin:0;font-size:15px}.job p{margin:8px 0 0;font-size:13px;color:var(--muted);word-break:break-word}
-.job .links{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}
-.token{margin-top:16px;font-size:13px;color:var(--muted)}
-.token summary{cursor:pointer;font-weight:700;color:var(--ink)}
-.token .row{margin-top:10px}
-.account{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;
-margin:0 0 14px;padding:10px 14px;border:1px solid var(--line);border-radius:12px;background:#fbfcff;font-size:13px}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--ink);
+  font-family:var(--sans);font-size:15px;line-height:1.65;-webkit-font-smoothing:antialiased}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+
+/* Top navigation */
+.topbar{position:sticky;top:0;z-index:40;background:rgba(255,255,255,.97);
+  border-bottom:1px solid var(--line);backdrop-filter:blur(10px)}
+.topbar-inner{max-width:1240px;margin:0 auto;padding:11px clamp(16px,4vw,32px);
+  display:flex;align-items:center;gap:20px;flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:10px;color:var(--ink)}
+.brand:hover{text-decoration:none}
+.brand-mark{width:36px;height:36px;border-radius:9px;display:grid;place-items:center;
+  background:var(--accent);color:#fff;font-family:var(--serif);font-size:15px;letter-spacing:.04em}
+.brand-text b{display:block;font-size:15px;line-height:1.2;letter-spacing:.01em}
+.brand-text small{display:block;color:var(--muted);font-size:11.5px;line-height:1.35}
+.main-nav{display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin-left:auto}
+.main-nav a{padding:7px 11px;border-radius:7px;color:var(--muted);font-size:13.5px;font-weight:600}
+.main-nav a:hover{background:var(--accent-soft);color:var(--accent);text-decoration:none}
+.main-nav a.active{background:var(--accent-soft);color:var(--accent)}
+.account{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:12.5px;color:var(--muted);
+  padding-left:14px;border-left:1px solid var(--line)}
 .account form{margin:0}
-.notice{margin-top:12px;padding:10px 13px;border-radius:10px;background:#fff8eb;color:#8a5a12;font-size:12.5px}
-.section-head{display:flex;justify-content:space-between;align-items:baseline;gap:12px;margin:34px 0 12px}
-.section-head h2{margin:0;font-size:22px}.section-head .hint{color:var(--muted);font-size:13px}
-.table-wrap{overflow-x:auto;background:#fff;border:1px solid var(--line);border-radius:var(--radius);
-box-shadow:var(--shadow)}
-table{width:100%;border-collapse:collapse;font-size:13.5px}
-th,td{text-align:left;padding:13px 14px;border-bottom:1px solid var(--line);vertical-align:middle}
-th{color:var(--muted);font-size:11.5px;text-transform:uppercase;letter-spacing:.05em}
-tbody tr:hover{background:#f8faff}tbody tr:last-child td{border-bottom:0}
-.teacher{font-weight:700}.muted{color:var(--muted);font-size:12.5px}
-.badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;margin-right:4px}
-.badge.ok{background:#e6f7f3;color:#0b7f6f}.badge.no{background:#f1f3f8;color:#8b95a8}
-.actions{display:flex;gap:8px;flex-wrap:wrap}
-.empty{padding:26px;text-align:center;color:var(--muted)}
-#reviewer-home{display:none}
-body[data-reviewer="1"] #upload-area{display:none}
-body[data-reviewer="1"] #reviewer-home{display:block}
-body[data-reviewer="1"] #queue-section,
-body[data-reviewer="1"] #queue-card,
-body[data-reviewer="1"] #pending-head,
-body[data-reviewer="1"] #pending-wrap{display:none}
+.account b{color:var(--ink)}
+.token{margin:0;font-size:12.5px;color:var(--muted)}
+.token summary{cursor:pointer;font-weight:600;color:var(--ink)}
+.token .row{display:flex;gap:8px;margin-top:8px}
+.token input{min-width:190px}
+.notice{margin-top:10px;padding:10px 13px;border-radius:9px;background:#fff8eb;
+  border:1px solid #f0dfbd;color:#7a4e0d;font-size:12.5px}
+
+/* Page heading */
+.page-head{background:#fff;border-bottom:1px solid var(--line)}
+.page-head-inner{max-width:1240px;margin:0 auto;padding:36px clamp(16px,4vw,32px) 30px}
+.eyebrow{margin:0 0 8px;font-size:11px;letter-spacing:.18em;text-transform:uppercase;
+  color:var(--accent);font-weight:700}
+.page-head h1{margin:0;font-family:var(--serif);font-size:clamp(30px,4vw,44px);
+  font-weight:600;line-height:1.18;letter-spacing:-.01em}
+.page-head .lede{margin:10px 0 0;max-width:780px;color:var(--muted);font-size:14.5px}
+.main{max-width:1240px;margin:0 auto;padding:26px clamp(16px,4vw,32px) 64px}
+
+/* Shared blocks */
+.section-head{display:flex;justify-content:space-between;align-items:baseline;gap:14px;
+  margin:30px 0 12px;padding-bottom:8px;border-bottom:1px solid var(--line)}
+.section-head:first-child{margin-top:0}
+.section-head h2{margin:0;font-family:var(--serif);font-size:22px;font-weight:600}
+.section-head .hint{color:var(--muted);font-size:12.5px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
+  padding:22px;box-shadow:var(--shadow)}
+.card h2{margin:0 0 4px;font-family:var(--serif);font-size:20px;font-weight:600}
+.card .sub{color:var(--muted);font-size:13px;margin-bottom:16px}
+.upload-grid{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,.85fr);
+  gap:18px;align-items:start;margin-bottom:8px}
+.info-stack{display:grid;gap:0}
+.info-item{display:grid;grid-template-columns:34px 1fr;gap:12px;padding:13px 0;
+  border-top:1px solid var(--line)}
+.info-item:first-child{border-top:0;padding-top:0}
+.info-index{width:34px;height:34px;border-radius:9px;display:grid;place-items:center;
+  background:var(--accent-soft);color:var(--accent);font-weight:700;font-size:12px}
+.info-item h3{margin:0 0 3px;font-size:14.5px}
+.info-item p{margin:0;color:var(--muted);font-size:13px}
+
+/* Upload form */
+.drop{border:2px dashed #cbd5e1;border-radius:12px;padding:26px 18px;text-align:center;
+  background:#fafbfd;cursor:pointer;transition:.15s ease}
+.drop:hover,.drop.drag{border-color:var(--accent);background:var(--accent-soft)}
+.drop b{display:block;font-size:15px;margin-bottom:4px}
+.drop span{color:var(--muted);font-size:12.5px}
+.field{display:grid;gap:6px;margin-top:14px}
+.field label{font-size:12.5px;color:var(--muted);font-weight:600}
+input[type=text],input[type=password],select{width:100%;border:1px solid var(--line);
+  border-radius:9px;padding:10px 12px;font:inherit;background:#fff;color:var(--ink)}
+input[type=text]:focus,input[type=password]:focus,select:focus{
+  outline:2px solid rgba(31,78,121,.14);border-color:var(--accent)}
+.row{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+.row>*{flex:1;min-width:150px}
+.check{display:flex;gap:8px;align-items:center;color:var(--muted);font-size:13px;margin-top:14px}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;padding:10px 18px;
+  border:1px solid var(--accent);border-radius:9px;background:var(--accent);color:#fff;
+  font:inherit;font-size:13.5px;font-weight:600;cursor:pointer;transition:.15s ease}
+.btn:hover{background:#163a5c;text-decoration:none}
+.btn:disabled{opacity:.55;cursor:not-allowed}
+.btn.ghost{background:#fff;color:var(--accent);border-color:var(--line)}
+.btn.ghost:hover{background:var(--accent-soft);border-color:#c7d4e2}
+.btn.danger{background:#fff;color:var(--danger);border-color:#e5c4c4}
+.btn.small{padding:6px 11px;font-size:12px;border-radius:7px}
+.form-actions{margin-top:16px;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.mode-hint{font-size:12px;color:var(--muted);margin-top:6px}
+.field.disabled{opacity:.55}
+.job{border:1px solid var(--line);border-radius:11px;padding:14px;background:#fbfcfe;margin-top:10px}
+.job h3{margin:0;font-size:14.5px}
+.job p{margin:6px 0 0;font-size:12.5px;color:var(--muted)}
+
+/* Queue */
 .queue-card{padding:18px 20px}
-.queue-summary{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px}
-.queue-summary .pill b{margin-left:4px}
-.queue-card .table-wrap{box-shadow:none;margin-top:10px}
-.queue-card th,.queue-card td{padding:10px 12px}
-.queue-pos{font-weight:800;color:#3353c7;white-space:nowrap}
+.queue-summary{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px}
+.pill{display:inline-block;padding:3px 9px;border-radius:999px;font-size:11.5px;
+  font-weight:700;background:#eef2f7;color:#40506a}
+.pill b{margin-left:5px}
+.pill.queued{background:#fdf4e7;color:#8a5a12}
+.pill.running{background:#eaf1f9;color:var(--accent)}
+.pill.success{background:#e9f6ee;color:var(--green)}
+.pill.failed{background:#fbeaea;color:var(--danger)}
+.queue-card .table-wrap{box-shadow:none;margin-top:8px}
+.queue-card th,.queue-card td{padding:9px 11px}
+.queue-pos{font-weight:700;color:var(--accent);white-space:nowrap}
 .queue-file{max-width:230px;word-break:break-all;color:var(--muted);font-size:12.5px}
 .queue-error{color:var(--danger);font-size:12px;word-break:break-word;max-width:280px}
 .recent{margin-top:14px}
-.recent summary{cursor:pointer;font-weight:700;font-size:13px;color:var(--ink)}
-.field.disabled{opacity:.55}
-.mode-hint{font-size:12px;color:var(--muted);margin-top:6px}
-footer{max-width:1180px;margin:0 auto;padding:0 34px 46px;color:var(--muted);font-size:12.5px}
-.home-panel{margin-top:24px}
-.home-head{display:flex;justify-content:space-between;align-items:flex-end;gap:14px;flex-wrap:wrap;margin-bottom:14px}
-.home-head h2{margin:0;font-size:24px;letter-spacing:-.01em}
+.recent summary{cursor:pointer;font-weight:600;font-size:13px;color:var(--ink)}
+
+/* Tables */
+.table-wrap{overflow-x:auto;background:#fff;border:1px solid var(--line);
+  border-radius:var(--radius);box-shadow:var(--shadow)}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:left;padding:11px 12px;border-bottom:1px solid var(--line);vertical-align:middle}
+th{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.05em;background:#fafbfd}
+tbody tr:hover{background:#f8fafc}
+tbody tr:last-child td{border-bottom:0}
+.teacher{font-weight:600;color:var(--ink)}
+.muted{color:var(--muted);font-size:12.5px}
+.badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;
+  font-weight:700;white-space:nowrap}
+.badge.ok{background:#e9f6ee;color:var(--green)}
+.badge.no{background:#f1f3f7;color:#6b7688}
+.actions{display:flex;gap:6px;flex-wrap:wrap}
+.empty{padding:26px;text-align:center;color:var(--muted)}
+#teacher-body td:nth-child(3){white-space:nowrap}
+
+/* Teacher gallery */
+.home-panel{padding-top:4px}
+.home-head{display:flex;justify-content:space-between;align-items:flex-end;gap:14px;
+  flex-wrap:wrap;margin-bottom:14px}
+.home-head h2{margin:0;font-family:var(--serif);font-size:24px;font-weight:600}
 .home-head p{margin:4px 0 0;color:var(--muted);font-size:13px}
-.home-tools{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:14px}
-.home-tools input{flex:1;min-width:200px;max-width:380px}
-.home-stats{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px}
-.home-stat{background:#fff;border:1px solid var(--line);border-radius:12px;padding:9px 14px;
-font-size:12px;color:var(--muted);box-shadow:var(--shadow)}
-.home-stat b{display:block;font-size:19px;color:var(--ink);line-height:1.2;margin-bottom:1px}
-.home-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:16px}
-.home-group-title{grid-column:1/-1;display:flex;align-items:center;gap:10px;margin:18px 0 0;
-padding-bottom:7px;border-bottom:1px solid var(--line);font-size:14px;color:#1b2946;letter-spacing:.02em}
-.home-group-title:first-child{margin-top:0}
-.home-group-title .hint{margin-left:auto;font-weight:400}
-.home-card{background:#fff;border:1px solid var(--line);border-radius:16px;padding:18px 18px 15px;
-box-shadow:var(--shadow);display:flex;flex-direction:column;gap:11px;
-transition:transform .15s ease,box-shadow .15s ease}
-.home-card:hover{transform:translateY(-2px);box-shadow:0 18px 38px rgba(20,32,58,.12)}
-.home-card-top{display:flex;gap:12px;align-items:flex-start}
-.home-avatar{width:46px;height:46px;border-radius:14px;display:grid;place-items:center;flex:0 0 auto;
-background:linear-gradient(135deg,#3056d3,#0e9f8a);color:#fff;font-size:18px;font-weight:800;
-box-shadow:0 8px 18px rgba(48,86,211,.22)}
-.home-card h3{margin:0;font-size:17px;line-height:1.3}
-.home-card h3 a{color:var(--ink)}
-.home-aff{margin:2px 0 0;color:var(--muted);font-size:12px}
-.home-status{margin-left:auto}
-.home-tagline{margin:0;color:#3c4a64;font-size:13px;min-height:38px;
-display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
-.home-tags{display:flex;gap:6px;flex-wrap:wrap}
-.home-tag{display:inline-block;padding:2px 9px;border-radius:999px;font-size:11px;font-weight:700;
-background:#eef2ff;color:#3353c7;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.home-card-foot{margin-top:auto;padding-top:11px;border-top:1px solid var(--line);
-display:flex;gap:12px;align-items:center;flex-wrap:wrap;color:var(--muted);font-size:12px}
-.home-card-foot .actions{margin-left:auto}
-.home-empty{grid-column:1/-1;background:#fff;border:1px dashed #cbd6ee;border-radius:16px;
-padding:30px;text-align:center;color:var(--muted)}
-body[data-admin="0"] .admin-only{display:none!important}
-@media(max-width:860px){.grid{grid-template-columns:1fr}}
-
-/* ============================================================
-   Editorial dark theme — original implementation.
-   Layout language: full-bleed serif hero, quiet motion, thin rules.
-   ============================================================ */
-:root{
-  --ink:#f3efe6;--muted:#98938a;--line:rgba(243,239,230,.15);
-  --bg:#050505;--card:#0b0b0c;--accent:#f3efe6;--green:#9fc4b5;
-  --warm:#c9a46b;--danger:#d98585;--radius:22px;
-  --shadow:0 40px 90px rgba(0,0,0,.45);
-  --serif:"Iowan Old Style","Palatino Linotype","Noto Serif SC","Songti SC","STSong",serif;
-  --sans:"Inter","Helvetica Neue","PingFang SC","Microsoft YaHei","Noto Sans SC",sans-serif;
-}
-html{scroll-behavior:smooth;scrollbar-color:rgba(243,239,230,.3) #050505}
-[id]{scroll-margin-top:96px}
-::selection{background:#f3efe6;color:#050505}
-body{background:var(--bg);color:var(--ink);font-family:var(--sans);font-size:15px;-webkit-font-smoothing:antialiased}
-a{color:var(--ink);text-decoration:none}
-a:hover{text-decoration:none}
-.bg-canvas{position:fixed;inset:0;width:100%;height:100%;z-index:0;pointer-events:none;opacity:.55}
-body::before{content:"";position:fixed;inset:0;z-index:0;pointer-events:none;
-  background:radial-gradient(900px 620px at 12% 0%,rgba(255,255,255,.07),transparent 68%),
-  radial-gradient(720px 520px at 88% 18%,rgba(201,164,107,.06),transparent 66%),
-  linear-gradient(180deg,#050505 0%,#070707 100%)}
-main,.hero,.site-bar,footer{position:relative;z-index:1}
-.site-bar{position:fixed;top:0;left:0;right:0;z-index:50;display:flex;align-items:center;justify-content:space-between;
-  gap:20px;padding:24px clamp(20px,5vw,72px);transition:padding .4s ease,background .4s ease,border-color .4s ease;
-  border-bottom:1px solid transparent}
-.site-bar.is-scrolled{padding-top:14px;padding-bottom:14px;background:rgba(5,5,5,.82);
-  backdrop-filter:blur(18px);border-bottom-color:var(--line)}
-.site-logo{font-family:var(--serif);font-size:15px;letter-spacing:.14em;color:var(--ink)}
-.site-logo span{opacity:.4;margin:0 8px}
-.site-nav{display:flex;gap:clamp(14px,2vw,30px);font-size:10.5px;letter-spacing:.18em;
-  text-transform:uppercase;color:var(--muted)}
-.site-nav a{position:relative;padding:4px 0;color:inherit}
-.site-nav a::after{content:"";position:absolute;left:0;bottom:0;width:100%;height:1px;background:var(--ink);
-  transform:scaleX(0);transform-origin:right;transition:transform .45s cubic-bezier(.2,.7,.2,1)}
-.site-nav a:hover{color:var(--ink)}.site-nav a:hover::after{transform:scaleX(1);transform-origin:left}
-.hero{min-height:100svh;display:flex;flex-direction:column;justify-content:center;background:none;
-  color:var(--ink);padding:150px clamp(20px,6vw,84px) 100px;overflow:hidden}
-.hero::before{content:"";position:absolute;width:60vw;height:60vw;max-width:760px;max-height:760px;
-  right:-16vw;top:-18vw;border-radius:50%;pointer-events:none;
-  background:radial-gradient(circle at 50% 50%,rgba(255,255,255,.09),rgba(255,255,255,0) 65%);
-  filter:blur(10px);animation:orbDrift 18s ease-in-out infinite alternate}
-.hero::after{content:"";position:absolute;left:-14vw;bottom:-24vw;width:52vw;height:52vw;
-  max-width:640px;max-height:640px;border-radius:50%;pointer-events:none;
-  background:radial-gradient(circle at 50% 50%,rgba(201,164,107,.08),rgba(201,164,107,0) 68%);
-  background-size:auto;mask-image:none;-webkit-mask-image:none;
-  filter:blur(12px);animation:orbDrift 22s ease-in-out infinite alternate-reverse}
-.hero>.eyebrow,.hero>h1,.hero>p,.hero>.status{position:relative;z-index:2}
-.hero .eyebrow{font-size:10.5px;letter-spacing:.28em;font-weight:500;color:var(--muted)}
-.hero h1{font-family:var(--serif);font-weight:400;font-size:clamp(52px,9.2vw,124px);line-height:.92;
-  letter-spacing:-.045em;margin:18px 0 26px;max-width:1160px}
-.hero p{max-width:640px;color:var(--muted);font-size:clamp(13.5px,1.15vw,16px);line-height:1.95;margin:0}
-.hero .status{display:inline-flex;gap:10px;align-items:center;margin-top:30px;font-size:10.5px;
-  letter-spacing:.18em;text-transform:uppercase;color:var(--muted)}
-.dot{width:6px;height:6px;border-radius:50%;background:var(--warm);
-  box-shadow:0 0 0 0 rgba(201,164,107,.5);animation:statusPulse 2.6s ease-out infinite}
-.hero-scroll{position:absolute;left:clamp(20px,6vw,84px);bottom:34px;display:flex;align-items:center;gap:12px;
-  font-size:9px;letter-spacing:.3em;text-transform:uppercase;color:var(--muted);z-index:2}
-.hero-scroll i{display:block;width:58px;height:1px;background:linear-gradient(90deg,var(--muted),transparent);
-  transform-origin:left;animation:scrollLine 2.8s ease-in-out infinite}
-.hero-scroll::before{content:"";display:block;width:1px;height:36px;
-  background:linear-gradient(180deg,transparent,var(--muted));animation:scrollDrop 2.8s ease-in-out infinite}
-main{max-width:1280px;margin:0 auto;padding:0 clamp(18px,5vw,40px) 90px;counter-reset:section}
-.card,.table-wrap,.queue-card{background:linear-gradient(165deg,rgba(255,255,255,.045),rgba(255,255,255,.012));
-  border:1px solid var(--line);box-shadow:0 30px 70px rgba(0,0,0,.28);border-radius:var(--radius);
-  backdrop-filter:blur(10px)}
-.card{padding:clamp(22px,2.6vw,34px)}
-.card h2,.card h3{font-family:var(--serif);font-weight:400;letter-spacing:-.01em}
-.card h2{font-size:clamp(22px,2.4vw,30px)}
-.card .sub{color:var(--muted);font-size:12.5px;line-height:1.8}
-.home-panel{margin-top:0;padding-top:20px}
-.home-head h2{font-family:var(--serif);font-size:clamp(32px,4.4vw,58px);font-weight:400;letter-spacing:-.03em}
-.home-head p{color:var(--muted);font-size:12px;letter-spacing:.04em}
-.home-head .hint,.section-head .hint{color:var(--muted);font-size:10.5px;letter-spacing:.16em;text-transform:uppercase}
-.home-stats{gap:0;border-top:1px solid var(--line);border-bottom:1px solid var(--line);margin:26px 0 24px}
-.home-stat{background:none;border:0;border-right:1px solid var(--line);border-radius:0;box-shadow:none;
-  padding:18px 22px;flex:1;min-width:130px}
+.home-stats{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));
+  border-top:1px solid var(--line);border-bottom:1px solid var(--line);
+  margin-bottom:18px;background:#fff}
+.home-stat{padding:14px 18px;border-right:1px solid var(--line);font-size:12.5px;color:var(--muted)}
 .home-stat:last-child{border-right:0}
-.home-stat b{font-family:var(--serif);font-size:clamp(30px,3vw,42px);font-weight:400;color:var(--ink);line-height:1}
-.home-tools{margin:22px 0 10px}
-.home-tools input{background:rgba(255,255,255,.025);border:1px solid var(--line);border-radius:999px;
-  color:var(--ink);padding:13px 20px;font-size:13px}
-.home-tools input::placeholder{color:var(--muted)}
-.home-grid{gap:18px}
-.home-group-title{font-family:var(--serif);font-size:clamp(22px,2.6vw,34px);font-weight:400;color:var(--ink);
-  margin:38px 0 4px;padding-bottom:14px;border-bottom:1px solid var(--line);letter-spacing:-.02em}
-.home-group-title:first-child{margin-top:6px}
-.home-group-title .hint{font-family:var(--sans);font-size:9.5px;letter-spacing:.2em;
-  text-transform:uppercase;color:var(--muted)}
-.home-card{background:linear-gradient(180deg,rgba(255,255,255,.045),rgba(255,255,255,.012));
-  border:1px solid var(--line);border-radius:20px;padding:24px;box-shadow:none;position:relative;
-  overflow:hidden;animation:cardIn .8s cubic-bezier(.19,1,.22,1) backwards;
-  transition:transform .5s cubic-bezier(.2,.7,.2,1),border-color .5s,box-shadow .5s}
-.home-card::before{content:"";position:absolute;left:24px;right:24px;top:0;height:1px;
-  background:linear-gradient(90deg,transparent,rgba(255,255,255,.5),transparent);
-  opacity:0;transition:opacity .5s}
-.home-card:hover{transform:translateY(-7px);border-color:rgba(243,239,230,.34);
-  box-shadow:0 34px 70px rgba(0,0,0,.48)}
-.home-card:hover::before{opacity:1}
-.home-avatar{width:46px;height:46px;border-radius:50%;background:transparent;border:1px solid var(--line);
-  color:var(--ink);font-family:var(--serif);font-size:20px;box-shadow:none}
-.home-card h3{font-family:var(--serif);font-size:23px;font-weight:400;letter-spacing:-.01em}
+.home-stat b{display:block;font-family:var(--serif);font-size:26px;font-weight:600;
+  color:var(--ink);line-height:1.2;margin-bottom:2px}
+.home-tools{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
+.home-search{position:relative;display:flex;flex:1;min-width:220px;max-width:440px}
+.home-search svg{position:absolute;left:13px;top:50%;width:15px;height:15px;
+  transform:translateY(-50%);stroke:var(--muted);fill:none;stroke-width:1.6;
+  stroke-linecap:round;pointer-events:none}
+.home-search:focus-within svg{stroke:var(--accent)}
+.home-search input{width:100%;padding-left:38px;padding-right:14px;border:1px solid var(--line);
+  border-radius:9px;height:40px;background:#fff}
+.home-filters{display:flex;gap:7px;flex-wrap:wrap;margin-bottom:16px}
+.home-chip{--chip:var(--accent);display:inline-flex;align-items:center;gap:7px;
+  border:1px solid var(--line);border-radius:999px;padding:6px 12px;background:#fff;
+  color:var(--muted);font:inherit;font-size:12px;font-weight:600;cursor:pointer;
+  transition:.15s ease}
+.home-chip:hover{border-color:#c7d4e2;color:var(--ink)}
+.home-chip[aria-pressed="true"]{background:var(--chip);border-color:var(--chip);color:#fff}
+.home-chip .swatch{width:6px;height:6px;border-radius:50%;background:var(--chip)}
+.home-chip[aria-pressed="true"] .swatch{background:#fff;opacity:.85}
+.home-chip .n{opacity:.65;font-weight:500;font-variant-numeric:tabular-nums}
+.home-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:14px}
+.home-group-title{grid-column:1/-1;display:flex;align-items:center;gap:10px;
+  margin:16px 0 0;padding-bottom:9px;border-bottom:1px solid var(--line);
+  font-family:var(--serif);font-size:21px;font-weight:600;color:var(--ink)}
+.home-group-title:first-child{margin-top:0}
+.home-group-title .group-dot{width:7px;height:7px;border-radius:50%;
+  background:var(--dept,var(--accent));flex:0 0 auto}
+.home-group-title .group-index{font-family:var(--sans);font-size:10px;
+  letter-spacing:.12em;color:var(--muted);font-weight:600}
+.home-group-title .group-name{flex:1}
+.home-group-title .hint{margin-left:auto;font-family:var(--sans);font-size:11.5px;
+  color:var(--muted);font-weight:400}
+.home-card{--dept:var(--accent);background:#fff;border:1px solid var(--line);
+  border-radius:12px;padding:16px;display:flex;flex-direction:column;gap:10px;
+  box-shadow:0 1px 2px rgba(16,24,40,.03);
+  transition:border-color .15s ease,box-shadow .15s ease,transform .15s ease}
+.home-card:hover{transform:translateY(-2px);box-shadow:0 10px 26px rgba(16,24,40,.08);
+  border-color:color-mix(in srgb,var(--dept) 32%,var(--line))}
+.home-card-top{display:flex;gap:11px;align-items:flex-start}
+.home-avatar{width:42px;height:42px;border-radius:10px;display:grid;place-items:center;
+  flex:0 0 auto;background:color-mix(in srgb,var(--dept) 10%,#fff);
+  border:1px solid color-mix(in srgb,var(--dept) 30%,#fff);
+  color:color-mix(in srgb,var(--dept) 85%,#000);
+  font-family:var(--serif);font-size:19px;font-weight:600}
+.home-card h3{margin:0;font-size:16px;line-height:1.35}
 .home-card h3 a{color:var(--ink)}
-.home-aff,.home-card-foot{color:var(--muted);font-size:11px;letter-spacing:.05em}
-.home-tagline{color:#c9c5bc;font-size:13px;line-height:1.8;min-height:46px}
-.home-tag{background:transparent;border:1px solid var(--line);color:var(--muted);font-weight:500;
-  font-size:10px;letter-spacing:.05em;padding:4px 10px}
-.home-card-foot{border-top-color:var(--line)}
-.home-empty{background:rgba(255,255,255,.02);border:1px dashed var(--line);color:var(--muted);border-radius:20px}
-.badge{border-radius:999px;font-weight:500;letter-spacing:.05em}
-.badge.ok{background:rgba(159,196,181,.12);color:#b9d6cb}
-.badge.no{background:rgba(255,255,255,.05);color:var(--muted)}
-.pill{background:rgba(255,255,255,.06);color:var(--muted);font-weight:500;letter-spacing:.08em}
-.pill.queued{background:rgba(201,164,107,.12);color:#d8b77e}
-.pill.running{background:rgba(243,239,230,.1);color:var(--ink)}
-.pill.success{background:rgba(159,196,181,.12);color:#b9d6cb}
-.pill.failed{background:rgba(217,133,133,.12);color:#e3a3a3}
-.drop{background:rgba(255,255,255,.018);border:1px dashed rgba(243,239,230,.28);border-radius:16px;
-  transition:background .3s,border-color .3s}
-.drop:hover,.drop.drag{border-color:var(--ink);background:rgba(255,255,255,.05)}
-.drop b{font-family:var(--serif);font-size:20px;font-weight:400}
-.drop span{color:var(--muted);font-size:11.5px;letter-spacing:.08em}
-.field label{color:var(--muted);font-size:10.5px;letter-spacing:.12em;text-transform:uppercase;font-weight:500}
-input[type=text],select{background:rgba(255,255,255,.025);border:1px solid var(--line);border-radius:10px;
-  color:var(--ink);padding:12px 14px}
-input[type=text]:focus,select:focus{outline:1px solid var(--ink);border-color:var(--ink)}
-select option{background:#0b0b0c;color:var(--ink)}
-.check{color:var(--muted);font-size:12px}
-.btn{background:rgba(243,239,230,.08);color:var(--ink);border:1px solid var(--line);
-  border-radius:999px;font-weight:600;letter-spacing:.04em;
-  padding:12px 22px;transition:transform .3s,background .3s,border-color .3s}
-.btn:hover{background:rgba(243,239,230,.16);border-color:rgba(243,239,230,.34);
-  filter:none;transform:translateY(-1px)}
-.btn.ghost{background:transparent;color:var(--ink);border:1px solid var(--line)}
-.btn.ghost:hover{background:rgba(255,255,255,.06)}
-.btn.danger{background:rgba(217,133,133,.12);color:#e3a3a3;border:1px solid rgba(217,133,133,.3)}
-.btn.small{padding:7px 14px;font-size:11px;letter-spacing:.06em}
-.job{background:rgba(255,255,255,.02);border:1px solid var(--line);border-radius:14px}
-.job p{color:var(--muted)}
-.account{background:rgba(255,255,255,.02);border:1px solid var(--line);border-radius:14px;color:var(--muted)}
-.account a{color:var(--ink)}
-.notice{background:rgba(201,164,107,.08);border:1px solid rgba(201,164,107,.22);color:#d8b77e}
-.section-head{margin:72px 0 20px;align-items:flex-end;border-bottom:1px solid var(--line);padding-bottom:16px}
-.section-head h2{font-family:var(--serif);font-size:clamp(30px,4vw,52px);font-weight:400;
-  letter-spacing:-.03em;line-height:1}
-.section-head h2::before{display:block;counter-increment:section;content:"0" counter(section);
-  font-family:var(--sans);font-size:9px;letter-spacing:.24em;color:var(--muted);margin-bottom:12px}
-table{font-size:12.5px}
-th{color:var(--muted);font-size:9.5px;letter-spacing:.18em;text-transform:uppercase;
-  border-bottom:1px solid var(--line)}
-td{border-bottom:1px solid rgba(243,239,230,.08);color:#d7d3ca}
-tbody tr:hover{background:rgba(255,255,255,.03)}
-.teacher{font-family:var(--serif);font-weight:400;font-size:16px}
-.muted{color:var(--muted)}
-.queue-pos{color:var(--warm)}.queue-file,.queue-error{color:var(--muted)}
-.recent summary,.token summary{color:var(--ink)}
-footer{max-width:1280px;margin:70px auto 0;border-top:1px solid var(--line);
-  color:var(--muted);font-size:10.5px;letter-spacing:.08em;padding:30px clamp(18px,5vw,40px) 50px}
-.split-title .char{display:inline-block;opacity:0;transform:translateY(1.05em);
-  animation:charRise 1s cubic-bezier(.19,1,.22,1) forwards;animation-delay:calc(var(--i)*55ms)}
-[data-reveal]{opacity:0;transform:translateY(26px);
-  transition:opacity .9s cubic-bezier(.2,.7,.2,1),transform .9s cubic-bezier(.2,.7,.2,1)}
-[data-reveal].is-visible{opacity:1;transform:none}
-@keyframes charRise{to{opacity:1;transform:translateY(0)}}
-@keyframes cardIn{from{opacity:0;transform:translateY(22px)}to{opacity:1;transform:none}}
-@keyframes orbDrift{from{transform:translate3d(0,0,0) scale(1)}to{transform:translate3d(-4vw,3vw,0) scale(1.08)}}
-@keyframes statusPulse{0%{box-shadow:0 0 0 0 rgba(201,164,107,.45)}70%{box-shadow:0 0 0 12px rgba(201,164,107,0)}100%{box-shadow:0 0 0 0 rgba(201,164,107,0)}}
-@keyframes scrollLine{0%,100%{transform:scaleX(.3);opacity:.4}50%{transform:scaleX(1);opacity:1}}
-@keyframes scrollDrop{0%{transform:scaleY(.2);opacity:.2}50%{transform:scaleY(1);opacity:1}100%{transform:scaleY(.2);opacity:.2}}
-@media(max-width:860px){
-  .site-nav{display:none}
-  .hero{padding-top:120px;min-height:88svh}
-  .hero h1{font-size:clamp(44px,13vw,72px)}
-  .home-stat{flex:1 1 45%;border-right:0;border-bottom:1px solid var(--line)}
-  .home-stat:nth-child(odd){border-right:1px solid var(--line)}
-  main{padding-left:16px;padding-right:16px}
-  .section-head h2{font-size:30px}
-}
-@media(prefers-reduced-motion:reduce){
-  *,*::before,*::after{animation-duration:.001ms!important;animation-iteration-count:1!important;
-    transition-duration:.001ms!important}
-  [data-reveal]{opacity:1;transform:none}
-}
+.home-aff{margin:2px 0 0;display:flex;align-items:center;gap:6px;
+  color:var(--muted);font-size:12px}
+.home-aff .aff-dot{width:4px;height:4px;border-radius:50%;
+  background:var(--dept);flex:0 0 auto}
+.home-status{margin-left:auto}
+.home-tagline{margin:0;color:#46536b;font-size:13px;line-height:1.6;min-height:41px;
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.home-tags{display:flex;gap:5px;flex-wrap:wrap}
+.home-tag{display:inline-block;padding:2px 8px;border-radius:5px;font-size:11px;
+  font-weight:600;background:#f1f4f8;color:#46536b;max-width:100%;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.home-card-foot{margin-top:auto;padding-top:10px;border-top:1px solid var(--line);
+  display:flex;gap:10px;align-items:center;flex-wrap:wrap;color:var(--muted);font-size:12px}
+.home-card-foot .actions{margin-left:auto}
+.home-empty{grid-column:1/-1;background:#fff;border:1px dashed #cbd5e1;
+  border-radius:12px;padding:34px;text-align:center;color:var(--muted)}
 
+.diff{border:1px solid var(--line);border-radius:9px;background:#fff;overflow:auto;
+  max-height:62vh;font:12px/1.6 ui-monospace,"SFMono-Regular",Consolas,monospace}
+.diff-line{padding:2px 10px;white-space:pre-wrap;word-break:break-word}
+.diff-add{background:#e6ffec;color:#0a5c2b}
+.diff-del{background:#ffebe9;color:#8a1c1c}
+.diff-meta{background:#f1f5f9;color:#47607a;font-weight:600}
+.diff-context{color:#4b5563}
+.report-body{font-size:14px;line-height:1.8;color:#253247}
+.report-body h1{font-family:var(--serif);font-size:26px;margin:0 0 16px;padding-bottom:9px;border-bottom:1px solid var(--line)}
+.report-body h2{font-family:var(--serif);font-size:20px;margin:26px 0 10px}
+.report-body h3{font-size:16px;margin:20px 0 8px}
+.report-body p{margin:0 0 12px}
+.report-body ul,.report-body ol{padding-left:22px;margin:0 0 12px}
+.report-body li{margin:4px 0}
+.report-body table{border-collapse:collapse;width:100%;margin:12px 0;font-size:12.5px}
+.report-body th,.report-body td{border:1px solid var(--line);padding:7px 9px;text-align:left}
+.report-body blockquote{margin:12px 0;padding:9px 14px;border-left:3px solid var(--accent);background:var(--accent-soft)}
+.report-body code{background:#eef2f7;border-radius:4px;padding:1px 5px}
+
+body[data-admin="0"] .admin-only{display:none!important}
+body[data-reviewer="1"] .admin-only{display:none!important}
+
+.site-foot{border-top:1px solid var(--line);background:#fff;margin-top:40px}
+.site-foot-inner{max-width:1240px;margin:0 auto;padding:18px clamp(16px,4vw,32px) 24px;
+  display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;
+  color:var(--muted);font-size:12px}
+.site-foot a{color:var(--accent)}
+
+@media(max-width:900px){
+  .upload-grid{grid-template-columns:1fr}
+  .home-stats{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .home-stat{border-bottom:1px solid var(--line)}
+  .home-stat:nth-child(2n){border-right:0}
+  .home-stat:last-child{border-bottom:0}
+}
+@media(max-width:620px){
+  .topbar-inner{gap:10px}
+  .main-nav{width:100%;margin-left:0}
+  .account{width:100%;border-left:0;padding-left:0}
+  .page-head-inner{padding-top:28px}
+  .home-grid{grid-template-columns:1fr}
+  .home-stat{padding:12px 14px}
+  .home-stat b{font-size:22px}
+}
+"""
+
+GITHUB_URL = "https://github.com/Srusru6/Check-Mentor-finnal"
+
+_GALLERY_HTML = """
+<section class="home-panel" id="home">
+  <div class="home-head">
+    <div>
+      <h2>按院系浏览导师</h2>
+      <p>非官方 AI 介绍主页 · 可包含公开网络信息 · 与官方报告分开生成</p>
+    </div>
+    <span class="hint" id="home-hint" aria-live="polite">加载中…</span>
+  </div>
+  <div class="home-stats">
+    <span class="home-stat"><b id="home-teacher-count">0</b>位导师</span>
+    <span class="home-stat"><b id="home-dept-count">0</b>个院系</span>
+    <span class="home-stat"><b id="home-approved-count">0</b>位已通过</span>
+    <span class="home-stat"><b id="home-paper-count">0</b>篇论文</span>
+    <span class="home-stat"><b id="home-built-count">0</b>个主页已生成</span>
+  </div>
+  <div class="home-tools">
+    <label class="home-search" for="home-search">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.6-3.6"></path></svg>
+      <input id="home-search" type="text" placeholder="搜索姓名、院系或研究方向" autocomplete="off">
+    </label>
+    <button class="btn ghost small admin-only" id="rebuild-homepages" type="button">重建全部主页</button>
+  </div>
+  <div class="home-filters" id="home-filters" role="group" aria-label="按院系筛选"></div>
+  <div class="home-grid" id="home-grid">
+    <div class="home-empty">加载中…</div>
+  </div>
+</section>
+"""
+
+_UPLOAD_HTML = """
+<div class="upload-grid">
+  <section class="card">
+    <h2>生成新报告</h2>
+    <div class="sub">支持 PDF、ZIP 提交包、Markdown / 文本。批量模式下每个文件作为一份独立提交，按顺序排队处理。</div>
+    <form id="upload-form">
+      <div class="drop" id="drop">
+        <b>点击选择文件，或拖拽到此处</b>
+        <span id="file-label">PDF / ZIP / MD / TXT / JSON / DOCX</span>
+        <input id="files" type="file" name="files" multiple hidden
+               accept=".pdf,.zip,.md,.markdown,.txt,.json,.docx">
+      </div>
+      <div class="row">
+        <div class="field" id="teacher-field">
+          <label for="teacher">教师姓名（可选，默认从提交包推导）</label>
+          <input id="teacher" type="text" name="teacher" maxlength="80" placeholder="例如：张三">
+        </div>
+        <div class="field">
+          <label for="mode">提交模式</label>
+          <select id="mode" name="mode">
+            <option value="single" selected>单个提交（多文件合并为一份）</option>
+            <option value="batch">批量提交（每个文件独立排队）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="language">报告语言</label>
+          <select id="language" name="language">
+            <option value="Chinese" selected>中文</option>
+            <option value="English">English</option>
+          </select>
+        </div>
+      </div>
+      <div class="mode-hint" id="mode-hint"></div>
+      <label class="check"><input type="checkbox" name="test_mode"> 快速模式（仅处理少量论文，用于验证）</label>
+      <div class="form-actions">
+        <button class="btn" type="submit" id="submit-btn">开始生成</button>
+        <span class="muted" id="form-hint"></span>
+      </div>
+    </form>
+  </section>
+
+  <aside class="card">
+    <h2>处理流程</h2>
+    <div class="sub">从原始论文到非官方主页与官方报告，两条流程独立完成。</div>
+    <div class="info-stack">
+      <div class="info-item">
+        <span class="info-index">01</span>
+        <div><h3>原文优先</h3><p>PDF 自动转 Markdown；只有 DOI / arXiv 时自动获取开放全文，再基于原文分析。</p></div>
+      </div>
+      <div class="info-item">
+        <span class="info-index">02</span>
+        <div><h3>教师要求最高优先级</h3><p>提交包中的研究方向、招生期望会注入全部分析提示词，论文信息作为事实依据。</p></div>
+      </div>
+      <div class="info-item">
+        <span class="info-index">03</span>
+        <div><h3>个人主页 + 官方报告</h3><p>AI 基于提交材料与公开信息生成非官方个人主页；官方报告独立生成，仅陈述研究事实。</p></div>
+      </div>
+    </div>
+  </aside>
+</div>
+
+<div class="section-head" id="queue-section">
+  <h2>处理队列</h2>
+  <span class="hint" id="queue-hint">加载中…</span>
+</div>
+<section class="card queue-card" id="queue-card">
+  <div class="queue-summary">
+    <span class="pill running">处理中<b id="q-running">0</b></span>
+    <span class="pill queued">排队<b id="q-queued">0</b></span>
+    <span class="pill success">完成<b id="q-success">0</b></span>
+    <span class="pill failed">失败<b id="q-failed">0</b></span>
+    <span class="muted" id="q-workers"></span>
+  </div>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>队列</th><th>教师</th><th>文件</th><th>状态</th><th>提交时间</th><th>操作</th></tr></thead>
+      <tbody id="queue-body"><tr><td colspan="6" class="empty">加载中…</td></tr></tbody>
+    </table>
+  </div>
+  <details class="recent" id="recent-wrap" hidden>
+    <summary>最近完成（<span id="recent-count">0</span>）</summary>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>教师</th><th>文件</th><th>状态</th><th>完成时间</th><th>操作</th></tr></thead>
+        <tbody id="recent-body"></tbody>
+      </table>
+    </div>
+  </details>
+</section>
+"""
+
+_REVIEW_INDEX_HTML = """
+<div class="section-head" id="teachers">
+  <h2>教师审核列表</h2>
+  <span class="hint" id="teacher-hint">加载中…</span>
+</div>
+<div class="table-wrap">
+  <table>
+    <thead><tr><th>教师</th><th>状态</th><th>论文</th><th>更新时间</th><th>产物</th><th>操作</th></tr></thead>
+    <tbody id="teacher-body"><tr><td colspan="6" class="empty">加载中…</td></tr></tbody>
+  </table>
+</div>
 """
 
 _INDEX_HTML = """<!doctype html>
@@ -1511,169 +1757,38 @@ _INDEX_HTML = """<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="csrf-token" content="__CSRF__">
-<title>Check-Mentor · 导师主页</title>
+<title>__PAGE_TITLE__ · Check-Mentor</title>
 <style>__CSS__</style>
 </head>
-<body data-auth-mode="__AUTH_MODE__" data-reviewer="__IS_REVIEWER__" data-admin="__IS_ADMIN__">
-<canvas id="bg-canvas" class="bg-canvas" aria-hidden="true"></canvas>
-<header class="site-bar" id="site-bar">
-  <a class="site-logo" href="/">CHECK<span>—</span>MENTOR</a>
-  <nav class="site-nav" aria-label="页面导航">
-    <a href="#home">主页</a>
-    <a href="#upload-area">生成</a>
-    <a href="#queue-section">队列</a>
-    <a href="#teachers">教师</a>
-  </nav>
+<body data-auth-mode="__AUTH_MODE__" data-reviewer="__IS_REVIEWER__" data-admin="__IS_ADMIN__" data-editor="__IS_EDITOR__" data-page="__PAGE__">
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="/">
+      <span class="brand-mark" aria-hidden="true">CM</span>
+      <span class="brand-text"><b>Check-Mentor</b><small>学术画像与导师主页</small></span>
+    </a>
+    <nav class="main-nav" aria-label="主导航">__NAV__</nav>
+    __ACCOUNT_BLOCK__
+  </div>
 </header>
-<header class="hero">
-  <div class="eyebrow">CHECK-MENTOR · FACULTY HOMEPAGES</div>
-  <h1 class="split-title">导师主页与学术画像</h1>
-  <p>__HERO_TEXT__</p>
-  <div class="status"><span class="dot"></span>服务运行中</div>
-  <div class="hero-scroll"><i></i><span>Scroll to explore</span></div>
+<header class="page-head">
+  <div class="page-head-inner">
+    <p class="eyebrow">__EYEBROW__</p>
+    <h1>__PAGE_TITLE__</h1>
+    <p class="lede">__PAGE_LEDE__</p>
+  </div>
 </header>
-<main>
-  <section class="home-panel" id="home">
-    <div class="home-head">
-      <div>
-        <h2>导师主页</h2>
-        <p>非官方 AI 介绍主页 · 可包含公开网络信息 · 与官方报告分开生成</p>
-      </div>
-      <span class="hint" id="home-hint">加载中…</span>
-    </div>
-    <div class="home-stats">
-      <span class="home-stat"><b id="home-teacher-count">0</b>位导师</span>
-      <span class="home-stat"><b id="home-approved-count">0</b>位已通过</span>
-      <span class="home-stat"><b id="home-paper-count">0</b>篇论文</span>
-      <span class="home-stat"><b id="home-built-count">0</b>个主页已生成</span>
-    </div>
-    <div class="home-tools">
-      <input id="home-search" type="text" placeholder="按姓名 / 院系 / 研究方向筛选导师">
-      <button class="btn ghost small admin-only" id="rebuild-homepages" type="button">重建全部主页</button>
-    </div>
-    <div class="home-grid" id="home-grid">
-      <div class="home-empty">加载中…</div>
-    </div>
-  </section>
-
-  <div class="grid" style="margin-top:28px">
-    <section class="card">
-      <div id="upload-area">
-        <h2>生成新报告</h2>
-        <div class="sub">支持 PDF、ZIP 提交包、Markdown / 文本。批量模式下每个文件作为一份独立提交，按顺序排队处理。</div>
-        <form id="upload-form">
-          <div class="drop" id="drop">
-            <b>点击选择文件，或拖拽到此处</b>
-            <span id="file-label">PDF / ZIP / MD / TXT / JSON / DOCX</span>
-            <input id="files" type="file" name="files" multiple hidden
-                   accept=".pdf,.zip,.md,.markdown,.txt,.json,.docx">
-          </div>
-          <div class="row">
-            <div class="field" id="teacher-field">
-              <label for="teacher">教师姓名（可选，默认从提交包推导）</label>
-              <input id="teacher" type="text" name="teacher" maxlength="80" placeholder="例如：张三">
-            </div>
-            <div class="field">
-              <label for="mode">提交模式</label>
-              <select id="mode" name="mode">
-                <option value="single" selected>单个提交（多文件合并为一份）</option>
-                <option value="batch">批量提交（每个文件独立排队）</option>
-              </select>
-            </div>
-            <div class="field">
-              <label for="language">报告语言</label>
-              <select id="language" name="language">
-                <option value="Chinese" selected>中文</option>
-                <option value="English">English</option>
-              </select>
-            </div>
-          </div>
-          <div class="mode-hint" id="mode-hint"></div>
-          <label class="check"><input type="checkbox" name="test_mode"> 快速模式（仅处理少量论文，用于验证）</label>
-          <div class="form-actions">
-            <button class="btn" type="submit" id="submit-btn">开始生成</button>
-            <span class="muted" id="form-hint"></span>
-          </div>
-        </form>
-      </div>
-      <div id="reviewer-home">
-        <h2>审核入口</h2>
-        <div class="sub">选择下方教师查看报告与提交对比，并提交审核意见或修改建议；修改建议需管理员审核通过后才会写入报告。</div>
-      </div>
-      __ACCOUNT_BLOCK__
-    </section>
-
-    <section class="card">
-      <h2>学术画像报告服务能力</h2>
-      <div class="sub">从原始论文到非官方主页与官方报告，两条流程独立完成。</div>
-      <div class="job" style="margin-top:0">
-        <h3>1 · 原文优先</h3>
-        <p>PDF 自动转 Markdown；只有 DOI / arXiv 时自动获取开放全文，再基于原文分析。</p>
-      </div>
-      <div class="job">
-        <h3>2 · 教师要求最高优先级</h3>
-        <p>提交包中的研究方向、招生期望会注入全部分析提示词，论文信息作为事实依据。</p>
-      </div>
-      <div class="job">
-        <h3>3 · 个人主页 + 官方报告</h3>
-        <p>AI 基于提交材料与公开信息生成非官方个人主页；官方报告独立生成，仅陈述研究事实，不评价教师本人。</p>
-      </div>
-    </section>
-  </div>
-
-  <div class="section-head" id="queue-section">
-    <h2>处理队列</h2>
-    <span class="hint" id="queue-hint">加载中…</span>
-  </div>
-  <section class="card queue-card" id="queue-card">
-    <div class="queue-summary">
-      <span class="pill running">处理中<b id="q-running">0</b></span>
-      <span class="pill queued">排队<b id="q-queued">0</b></span>
-      <span class="pill success">完成<b id="q-success">0</b></span>
-      <span class="pill failed">失败<b id="q-failed">0</b></span>
-      <span class="muted" id="q-workers"></span>
-    </div>
-    <div class="table-wrap">
-      <table>
-        <thead><tr><th>队列</th><th>教师</th><th>文件</th><th>状态</th><th>提交时间</th><th>操作</th></tr></thead>
-        <tbody id="queue-body"><tr><td colspan="6" class="empty">加载中…</td></tr></tbody>
-      </table>
-    </div>
-    <details class="recent" id="recent-wrap" hidden>
-      <summary>最近完成（<span id="recent-count">0</span>）</summary>
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>教师</th><th>文件</th><th>状态</th><th>完成时间</th><th>操作</th></tr></thead>
-          <tbody id="recent-body"></tbody>
-        </table>
-      </div>
-    </details>
-  </section>
-
-  <div class="section-head" id="pending-head" hidden>
-    <h2>待审核修改</h2>
-    <span class="hint" id="pending-hint"></span>
-  </div>
-  <div class="table-wrap" id="pending-wrap" hidden>
-    <table>
-      <thead><tr><th>教师</th><th>提交人</th><th>方式</th><th>内容摘要</th><th>提交时间</th><th>操作</th></tr></thead>
-      <tbody id="pending-body"></tbody>
-    </table>
-  </div>
-
-  <div class="section-head" id="teachers">
-    <h2>已有教师画像</h2>
-    <span class="hint" id="teacher-hint">加载中…</span>
-  </div>
-  <div class="table-wrap">
-    <table>
-      <thead><tr><th>教师</th><th>状态</th><th>论文</th><th>更新时间</th><th>产物</th><th>操作</th></tr></thead>
-      <tbody id="teacher-body"><tr><td colspan="6" class="empty">加载中…</td></tr></tbody>
-    </table>
-  </div>
+<main class="main">
+__PAGE_CONTENT__
 </main>
-<footer>Check-Mentor · 本页面不加载外部字体、脚本或统计代码。</footer>
+<footer class="site-foot">
+  <div class="site-foot-inner">
+    <span>Check-Mentor · 学术画像与导师主页</span>
+    <span>开源地址：<a href="__GITHUB_URL__" target="_blank" rel="noopener">GitHub · Srusru6/Check-Mentor-finnal</a></span>
+  </div>
+</footer>
 <script nonce="__NONCE__">
+
 (function () {
   const $ = (id) => document.getElementById(id);
   const form = $('upload-form');
@@ -1689,6 +1804,7 @@ _INDEX_HTML = """<!doctype html>
   const AUTH_MODE = document.body.dataset.authMode || 'off';
   const IS_REVIEWER = document.body.dataset.reviewer === '1';
   const IS_ADMIN = document.body.dataset.admin === '1';
+  const IS_EDITOR = document.body.dataset.editor === '1';
   const CSRF = (document.querySelector('meta[name="csrf-token"]') || {}).content || '';
   const queryToken = new URLSearchParams(location.search).get('token');
   if (queryToken) sessionStorage.setItem('cm_token', queryToken);
@@ -1753,9 +1869,10 @@ _INDEX_HTML = """<!doctype html>
     return isNaN(date.getTime()) ? value : date.toLocaleString('zh-CN', { hour12: false });
   }
   function selectedFiles() {
-    return Array.from(fileInput.files || []);
+    return fileInput ? Array.from(fileInput.files || []) : [];
   }
   function updateFileLabel() {
+    if (!fileLabel || !modeSelect || !fileInput) return;
     const files = selectedFiles();
     const batch = modeSelect.value === 'batch';
     if (!files.length) {
@@ -1769,6 +1886,7 @@ _INDEX_HTML = """<!doctype html>
   }
 
   function applyMode() {
+    if (!modeSelect || !teacherInput || !teacherField || !submitBtn || !modeHint) return;
     const batch = modeSelect.value === 'batch';
     teacherInput.disabled = batch;
     teacherField.classList.toggle('disabled', batch);
@@ -1778,22 +1896,24 @@ _INDEX_HTML = """<!doctype html>
       : '单个模式：同一教师的多个文件会合并为一份提交，多文件时必须填写教师姓名。';
     updateFileLabel();
   }
-  modeSelect.addEventListener('change', applyMode);
+  if (modeSelect) modeSelect.addEventListener('change', applyMode);
 
-  drop.addEventListener('click', () => fileInput.click());
-  fileInput.addEventListener('change', updateFileLabel);
-  ['dragenter', 'dragover'].forEach((name) => drop.addEventListener(name, (e) => {
-    e.preventDefault(); drop.classList.add('drag');
-  }));
-  ['dragleave', 'drop'].forEach((name) => drop.addEventListener(name, (e) => {
-    e.preventDefault(); drop.classList.remove('drag');
-  }));
-  drop.addEventListener('drop', (e) => {
-    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
-      fileInput.files = e.dataTransfer.files;
-      updateFileLabel();
-    }
-  });
+  if (drop && fileInput) {
+    drop.addEventListener('click', () => fileInput.click());
+    fileInput.addEventListener('change', updateFileLabel);
+    ['dragenter', 'dragover'].forEach((name) => drop.addEventListener(name, (e) => {
+      e.preventDefault(); drop.classList.add('drag');
+    }));
+    ['dragleave', 'drop'].forEach((name) => drop.addEventListener(name, (e) => {
+      e.preventDefault(); drop.classList.remove('drag');
+    }));
+    drop.addEventListener('drop', (e) => {
+      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+        fileInput.files = e.dataTransfer.files;
+        updateFileLabel();
+      }
+    });
+  }
 
   const saveToken = $('save-token');
   if (saveToken && tokenInput) {
@@ -1825,6 +1945,7 @@ _INDEX_HTML = """<!doctype html>
   let activeCount = 0;
   let queueBusy = false;
   function renderQueue(data) {
+    if (!$('queue-body')) return;
     const counts = data.counts || {};
     $('q-running').textContent = counts.running || 0;
     $('q-queued').textContent = counts.queued || 0;
@@ -1881,7 +2002,7 @@ _INDEX_HTML = """<!doctype html>
   }
 
   async function loadQueue() {
-    if (queueBusy) return;
+    if (queueBusy || !$('queue-body')) return;
     queueBusy = true;
     try {
       renderQueue(await api('/api/queue'));
@@ -1894,6 +2015,7 @@ _INDEX_HTML = """<!doctype html>
 
   async function loadPendingChanges() {
     if (IS_REVIEWER || !IS_ADMIN) return;
+    if (!$('pending-wrap') || !$('pending-head') || !$('pending-body')) return;
     try {
       const data = await api('/api/reviews/changes?status=pending&limit=20');
       const changes = data.changes || [];
@@ -1921,51 +2043,104 @@ _INDEX_HTML = """<!doctype html>
     }
   }
 
-  form.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    if (!selectedFiles().length) {
-      $('form-hint').textContent = '请先选择文件';
-      return;
-    }
-    const batch = modeSelect.value === 'batch';
-    submitBtn.disabled = true;
-    $('form-hint').textContent = batch
-      ? ('正在上传 ' + selectedFiles().length + ' 个文件…')
-      : '正在上传…';
-    try {
-      if (batch) {
-        const data = await api('/api/analyze/batch', {
-          method: 'POST', body: new FormData(form)
-        });
-        $('form-hint').textContent = '已提交 ' + data.count + ' 个任务，正在排队';
-      } else {
-        await api('/api/analyze', { method: 'POST', body: new FormData(form) });
-        $('form-hint').textContent = '已提交，正在排队';
+  if (form && modeSelect && submitBtn) {
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (!selectedFiles().length) {
+        $('form-hint').textContent = '请先选择文件';
+        return;
       }
-      form.reset();
-      applyMode();
-      await loadQueue();
-      loadPendingChanges();
-    } catch (err) {
-      $('form-hint').textContent = err.message;
-    } finally {
-      submitBtn.disabled = false;
-    }
-  });
+      const batch = modeSelect.value === 'batch';
+      submitBtn.disabled = true;
+      $('form-hint').textContent = batch
+        ? ('正在上传 ' + selectedFiles().length + ' 个文件…')
+        : '正在上传…';
+      try {
+        if (batch) {
+          const data = await api('/api/analyze/batch', {
+            method: 'POST', body: new FormData(form)
+          });
+          $('form-hint').textContent = '已提交 ' + data.count + ' 个任务，正在排队';
+        } else {
+          await api('/api/analyze', { method: 'POST', body: new FormData(form) });
+          $('form-hint').textContent = '已提交，正在排队';
+        }
+        form.reset();
+        applyMode();
+        await loadQueue();
+        loadPendingChanges();
+      } catch (err) {
+        $('form-hint').textContent = err.message;
+      } finally {
+        submitBtn.disabled = false;
+      }
+    });
+  }
 
   let lastTeachersPayload = { teachers: [] };
+  let activeDepartment = '';
+
+  const DEPT_COLORS = ['#8a5a2b', '#2f7d6b', '#2f5d9f', '#9a4d5a', '#63528f', '#5f7a3a', '#7a5a44'];
+  const WEAK_AREAS = new Set([
+    '研究工作', '研究', '科研工作', '研究方向', '学术研究', '主要研究',
+    '其他', '暂无', '未分类', 'research', 'research work', 'research direction',
+    'research directions', 'general', 'other', 'n/a', 'none'
+  ]);
+
+  function departmentColor(name) {
+    const text = String(name || '');
+    let hash = 0;
+    for (let i = 0; i < text.length; i += 1) {
+      hash = ((hash * 31) + text.charCodeAt(i)) >>> 0;
+    }
+    return DEPT_COLORS[hash % DEPT_COLORS.length];
+  }
+
+  function departmentOf(teacher) {
+    return String(teacher.department || '未分类').trim() || '未分类';
+  }
+
+  function cleanAreas(teacher) {
+    return (teacher.research_areas || [])
+      .map((area) => String(area || '').trim())
+      .filter((area) => area.length >= 2 && !WEAK_AREAS.has(area.toLowerCase()))
+      .slice(0, 3);
+  }
+
+  function displayTagline(teacher) {
+    const department = departmentOf(teacher);
+    const raw = String(teacher.tagline || '').trim();
+    if (!raw || raw === department || raw === String(teacher.affiliation || '').trim()) {
+      return teacher.has_homepage
+        ? '研究方向与代表性成果正在整理，进入主页查看完整介绍。'
+        : '尚未生成 AI 主页，点击“查看主页”查看规则回退版本。';
+    }
+    return raw;
+  }
 
   function renderHomeCards(payload) {
+    if (!$('home-grid')) return;
     const teachers = payload.teachers || [];
     const approvedCount = teachers.filter((t) => t.approved).length;
     const paperCount = teachers.reduce((sum, t) => sum + Number(t.papers || 0), 0);
     const builtCount = teachers.filter((t) => t.has_homepage).length;
+    const departments = Array.from(new Set(teachers.map(departmentOf)));
+    const departmentCounts = new Map();
+    teachers.forEach((t) => {
+      const department = departmentOf(t);
+      departmentCounts.set(department, (departmentCounts.get(department) || 0) + 1);
+    });
     $('home-teacher-count').textContent = teachers.length;
     $('home-approved-count').textContent = approvedCount;
     $('home-paper-count').textContent = paperCount;
     $('home-built-count').textContent = builtCount;
+    $('home-dept-count').textContent = departments.length;
+
+    if (activeDepartment && departments.indexOf(activeDepartment) < 0) {
+      activeDepartment = '';
+    }
     const query = String(($('home-search').value || '')).trim().toLowerCase();
-    const visible = teachers.filter((t) => {
+    const matched = teachers.filter((t) => {
       if (!query) return true;
       const haystack = [
         t.name, t.display_name, t.department, t.affiliation, t.tagline,
@@ -1973,61 +2148,115 @@ _INDEX_HTML = """<!doctype html>
       ].join(' ').toLowerCase();
       return haystack.indexOf(query) >= 0;
     });
-    $('home-hint').textContent = teachers.length
-      ? ('共 ' + teachers.length + ' 位导师 · 主页 ' + builtCount + ' 个'
-         + (query ? ' · 筛选出 ' + visible.length + ' 位' : ''))
-      : '暂无导师数据';
+    const visible = matched.filter(
+      (t) => !activeDepartment || departmentOf(t) === activeDepartment
+    );
+    const hint = ['共 ' + teachers.length + ' 位导师', departments.length + ' 个院系',
+      '主页 ' + builtCount + ' 个'];
+    if (query || activeDepartment) hint.push('筛选出 ' + visible.length + ' 位');
+    $('home-hint').textContent = teachers.length ? hint.join(' · ') : '暂无导师数据';
+
+    const filters = $('home-filters');
+    const chip = (label, count, value, color) => (
+      '<button type="button" class="home-chip" data-dept="' + esc(value) + '"'
+      + ' aria-pressed="' + (activeDepartment === value ? 'true' : 'false') + '"'
+      + (color ? ' style="--chip:' + color + '"' : '') + '>'
+      + (color ? '<span class="swatch"></span>' : '')
+      + '<span>' + esc(label) + '</span><span class="n">' + count + '</span>'
+      + '</button>'
+    );
+    const orderedDepartments = departments.slice().sort((a, b) => {
+      const aFallback = a === '未分类' || a === '其他';
+      const bFallback = b === '未分类' || b === '其他';
+      if (aFallback !== bFallback) return aFallback ? 1 : -1;
+      if (departmentCounts.get(b) !== departmentCounts.get(a)) {
+        return departmentCounts.get(b) - departmentCounts.get(a);
+      }
+      return a.localeCompare(b, 'zh-Hans-CN');
+    });
+    filters.innerHTML = teachers.length
+      ? (chip('全部', teachers.length, '', '')
+        + orderedDepartments.map((department) => chip(
+          department, departmentCounts.get(department) || 0, department,
+          departmentColor(department)
+        )).join(''))
+      : '';
+
     const grid = $('home-grid');
     if (!teachers.length) {
       grid.innerHTML = '<div class="home-empty">暂无导师数据。上传教师提交包并生成报告后，可在这里生成个人主页。</div>';
       return;
     }
     if (!visible.length) {
-      grid.innerHTML = '<div class="home-empty">没有匹配“' + esc(query) + '”的导师。</div>';
+      let message;
+      if (activeDepartment) {
+        message = '“' + esc(activeDepartment) + '”下没有匹配的导师。'
+          + (query ? '试试清空搜索，或切换到“全部”。' : '换一个院系看看。');
+      } else {
+        message = '没有匹配“' + esc(query) + '”的导师。';
+      }
+      grid.innerHTML = '<div class="home-empty">' + message + '</div>';
       return;
     }
-    const renderHomeCard = (t) => {
-      const approved = !!t.approved;
-      const areas = (t.research_areas || []).slice(0, 3)
+
+    const renderHomeCard = (teacher, department) => {
+      const approved = !!teacher.approved;
+      const color = departmentColor(department);
+      const areas = cleanAreas(teacher)
         .map((area) => '<span class="home-tag">' + esc(area) + '</span>').join('');
-      const tagline = t.tagline || '尚未生成 AI 主页，点击“进入主页”查看规则回退版本。';
-      const homeLabel = t.has_homepage ? '进入主页' : '查看主页';
+      const tagline = displayTagline(teacher);
+      const homeLabel = teacher.has_homepage ? '进入主页' : '查看主页';
       const status = '<span class="badge ' + (approved ? 'ok' : 'no') + ' home-status">'
         + (approved ? '已通过' : '未通过') + '</span>';
-      const reportLink = t.has_report
-        ? '<a class="btn ghost small" href="' + esc(withToken(t.report_url)) + '" target="_blank" rel="noopener">官方报告</a>'
+      const reportLink = teacher.has_report
+        ? '<a class="btn ghost small" href="' + esc(withToken(teacher.report_url)) + '" target="_blank" rel="noopener">官方报告</a>'
         : '';
       const reviewLink = IS_REVIEWER
-        ? '<a class="btn ghost small" href="' + esc(withToken(t.review_url)) + '">审核对比</a>'
-        : '';
-      return '<article class="home-card">'
+        ? '<a class="btn ghost small" href="' + esc(withToken(teacher.review_url)) + '">审核对比</a>'
+        : ((IS_EDITOR || IS_ADMIN)
+          ? '<a class="btn ghost small" href="/report/'
+            + encodeURIComponent(teacher.name) + '/edit">编辑报告</a>'
+          : '');
+      const affiliation = department === '未分类'
+        ? (teacher.affiliation || '单位待补充')
+        : department;
+      return '<article class="home-card" style="--dept:' + color + '">'
         + '<div class="home-card-top">'
-        + '<span class="home-avatar">' + esc(String(t.name || '?').slice(0, 1)) + '</span>'
-        + '<div style="min-width:0"><h3><a href="' + esc(withToken(t.homepage_url)) + '">' + esc(t.display_name || t.name) + '</a></h3>'
-        + '<p class="home-aff">' + esc(t.department || t.affiliation || '单位待补充') + '</p></div>'
+        + '<span class="home-avatar" aria-hidden="true">' + esc(String(teacher.name || '?').slice(0, 1)) + '</span>'
+        + '<div style="min-width:0"><h3><a href="' + esc(withToken(teacher.homepage_url)) + '">' + esc(teacher.display_name || teacher.name) + '</a></h3>'
+        + '<p class="home-aff"><span class="aff-dot"></span>' + esc(affiliation) + '</p></div>'
         + status + '</div>'
         + '<p class="home-tagline">' + esc(tagline) + '</p>'
         + '<div class="home-tags">' + (areas || '<span class="home-tag">研究方向待整理</span>') + '</div>'
-        + '<div class="home-card-foot"><span>' + Number(t.papers || 0) + ' 篇论文</span>'
-        + '<span>' + (t.has_homepage ? '主页已生成' : '待生成主页') + '</span>'
-        + '<div class="actions"><a class="btn small" href="' + esc(withToken(t.homepage_url)) + '">' + homeLabel + '</a>'
+        + '<div class="home-card-foot"><span>' + Number(teacher.papers || 0) + ' 篇论文</span>'
+        + '<span>' + (teacher.has_homepage ? '主页已生成' : '待生成主页') + '</span>'
+        + '<div class="actions"><a class="btn small" href="' + esc(withToken(teacher.homepage_url)) + '">' + homeLabel + '</a>'
         + reportLink + reviewLink + '</div></div>'
         + '</article>';
     };
+
     const groups = new Map();
-    visible.forEach((t) => {
-      const department = String(t.department || t.affiliation || '未分类').trim() || '未分类';
+    visible.forEach((teacher) => {
+      const department = departmentOf(teacher);
       if (!groups.has(department)) groups.set(department, []);
-      groups.get(department).push(t);
+      groups.get(department).push(teacher);
     });
     const ordered = Array.from(groups.entries()).sort((a, b) => {
+      const aFallback = a[0] === '未分类' || a[0] === '其他';
+      const bFallback = b[0] === '未分类' || b[0] === '其他';
+      if (aFallback !== bFallback) return aFallback ? 1 : -1;
       if (b[1].length !== a[1].length) return b[1].length - a[1].length;
       return a[0].localeCompare(b[0], 'zh-Hans-CN');
     });
-    grid.innerHTML = ordered.map(([department, items]) => {
-      return '<h3 class="home-group-title"><span>' + esc(department) + '</span>'
+    grid.innerHTML = ordered.map(([department, items], index) => {
+      const color = departmentColor(department);
+      const number = String(index + 1).padStart(2, '0');
+      return '<h3 class="home-group-title" style="--dept:' + color + '">'
+        + '<span class="group-dot"></span>'
+        + '<span class="group-index">' + number + '</span>'
+        + '<span class="group-name">' + esc(department) + '</span>'
         + '<span class="hint">' + items.length + ' 位导师</span></h3>'
-        + items.map(renderHomeCard).join('');
+        + items.map((teacher) => renderHomeCard(teacher, department)).join('');
     }).join('');
   }
 
@@ -2035,10 +2264,14 @@ _INDEX_HTML = """<!doctype html>
     const teachers = payload.teachers || [];
     lastTeachersPayload = payload;
     const approvedCount = teachers.filter((t) => t.approved).length;
-    $('teacher-hint').textContent = '共 ' + teachers.length
-      + ' 位 · 已通过 ' + approvedCount + ' 位';
+    const teacherHint = $('teacher-hint');
+    if (teacherHint) {
+      teacherHint.textContent = '共 ' + teachers.length
+        + ' 位 · 已通过 ' + approvedCount + ' 位';
+    }
     renderHomeCards(payload);
     const body = $('teacher-body');
+    if (!body) return;
     if (!teachers.length) {
       body.innerHTML = '<tr><td colspan="6" class="empty">暂无数据。上传教师提交包后，这里会出现画像。</td></tr>';
       return;
@@ -2071,9 +2304,14 @@ _INDEX_HTML = """<!doctype html>
       const actions = [];
       actions.push('<a class="btn small" href="' + esc(withToken(t.homepage_url)) + '" target="_blank" rel="noopener">主页</a>');
       actions.push('<a class="btn ghost small" href="' + esc(withToken(t.review_url)) + '">'
-        + (IS_REVIEWER ? '审核对比' : '审核 / 生成') + '</a>');
+        + (IS_REVIEWER ? '审核对比'
+          : ((IS_EDITOR || IS_ADMIN) ? '阅读' : '查看 / 审核')) + '</a>');
+      if (IS_ADMIN || IS_EDITOR) {
+        actions.push('<a class="btn ghost small" href="/report/' + encodeURIComponent(t.name)
+          + '/edit">编辑报告</a>');
+      }
       actions.push('<a class="btn ghost small" href="' + esc(withToken(t.dashboard_url)) + '" target="_blank" rel="noopener">数据看板</a>');
-      if (!IS_REVIEWER) {
+      if (IS_ADMIN) {
         actions.push('<button class="btn ghost small build-homepage" type="button" data-teacher="'
           + esc(t.name) + '">' + (t.has_homepage ? '重建主页' : '生成主页') + '</button>');
       }
@@ -2095,40 +2333,60 @@ _INDEX_HTML = """<!doctype html>
   }
 
   async function loadTeachers() {
-    $('teacher-hint').textContent = '加载中…';
+    const teacherHint = $('teacher-hint');
+    const homeHint = $('home-hint');
+    if (!teacherHint && !homeHint) return;
+    if (teacherHint) teacherHint.textContent = '加载中…';
     try {
       renderTeachers(await api('/api/teachers'));
     } catch (err) {
-      $('teacher-hint').textContent = '加载失败';
-      $('teacher-body').innerHTML = '<tr><td colspan="6" class="empty">' + esc(err.message) + '</td></tr>';
-      $('home-hint').textContent = '加载失败';
+      if (teacherHint) teacherHint.textContent = '加载失败';
+      const body = $('teacher-body');
+      if (body) body.innerHTML = '<tr><td colspan="6" class="empty">' + esc(err.message) + '</td></tr>';
+      if (homeHint) homeHint.textContent = '加载失败';
     }
   }
 
-  $('home-search').addEventListener('input', () => renderHomeCards(lastTeachersPayload));
-  $('rebuild-homepages').addEventListener('click', async () => {
-    if (!confirm('将依次为所有已有教师重新生成非官方个人主页（可能调用模型与公开网络检索）。继续？')) {
-      return;
-    }
-    const btn = $('rebuild-homepages');
-    btn.disabled = true;
-    try {
-      const data = await api('/api/homepages/rebuild', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ include_web: true })
-      });
-      $('home-hint').textContent = '已加入队列：' + data.count + ' 位导师'
-        + ((data.skipped || []).length ? '，跳过 ' + data.skipped.length + ' 位' : '');
-      await loadQueue();
-    } catch (err) {
-      alert('批量重建失败：' + err.message);
-    } finally {
-      btn.disabled = false;
-    }
-  });
+  const homeSearch = $('home-search');
+  if (homeSearch) {
+    homeSearch.addEventListener('input', () => renderHomeCards(lastTeachersPayload));
+  }
+  const homeFilters = $('home-filters');
+  if (homeFilters) {
+    homeFilters.addEventListener('click', (event) => {
+      const chip = event.target.closest('[data-dept]');
+      if (!chip) return;
+      activeDepartment = chip.dataset.dept || '';
+      renderHomeCards(lastTeachersPayload);
+    });
+  }
+  const rebuildBtn = $('rebuild-homepages');
+  if (rebuildBtn) {
+    rebuildBtn.addEventListener('click', async () => {
+      if (!confirm('将依次为所有已有教师重新生成非官方个人主页（可能调用模型与公开网络检索）。继续？')) {
+        return;
+      }
+      const btn = $('rebuild-homepages');
+      btn.disabled = true;
+      try {
+        const data = await api('/api/homepages/rebuild', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ include_web: true })
+        });
+        $('home-hint').textContent = '已加入队列：' + data.count + ' 位导师'
+          + ((data.skipped || []).length ? '，跳过 ' + data.skipped.length + ' 位' : '');
+        await loadQueue();
+      } catch (err) {
+        alert('批量重建失败：' + err.message);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
 
-  $('teacher-body').addEventListener('click', async (event) => {
+  const teacherBody = $('teacher-body');
+  if (teacherBody) teacherBody.addEventListener('click', async (event) => {
     const deleteBtn = event.target.closest('.delete-teacher');
     if (deleteBtn) {
       const teacherName = deleteBtn.getAttribute('data-teacher') || '';
@@ -2177,7 +2435,8 @@ _INDEX_HTML = """<!doctype html>
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ include_web: true })
         });
-        $('form-hint').textContent = '主页任务已加入队列：' + teacherName;
+        const hintEl = $('form-hint') || $('teacher-hint');
+        if (hintEl) hintEl.textContent = '主页任务已加入队列：' + teacherName;
         await loadQueue();
       } catch (err) {
         alert('生成主页失败：' + err.message);
@@ -2210,133 +2469,25 @@ _INDEX_HTML = """<!doctype html>
     }
   });
 
-  applyMode();
-  loadTeachers();
-  if (!IS_REVIEWER) {
+  const hasUpload = !!$('upload-form');
+  const hasGallery = !!$('home-grid');
+  const hasTeacherTable = !!$('teacher-body');
+  const hasQueue = !!$('queue-body');
+  const hasPending = !!$('pending-wrap');
+
+  if (hasUpload) applyMode();
+  if (hasGallery || hasTeacherTable) loadTeachers();
+  if (!IS_REVIEWER && hasQueue) {
     loadQueue();
-    loadPendingChanges();
     setInterval(loadQueue, 2500);
+  }
+  if (!IS_REVIEWER && hasPending) {
+    loadPendingChanges();
     setInterval(loadPendingChanges, 15000);
   }
 })();
 </script>
-<script nonce="__NONCE__">
-(function () {
-  const reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  const bar = document.getElementById('site-bar');
-  const syncBar = () => {
-    if (bar) bar.classList.toggle('is-scrolled', window.scrollY > 24);
-  };
-  syncBar();
-  window.addEventListener('scroll', syncBar, { passive: true });
 
-  // Split the hero title into staggered characters.
-  document.querySelectorAll('.split-title').forEach((el) => {
-    if (el.dataset.split === '1') return;
-    const text = (el.textContent || '').trim();
-    if (!text) return;
-    el.textContent = '';
-    Array.from(text).forEach((ch, index) => {
-      const span = document.createElement('span');
-      span.className = 'char';
-      span.style.setProperty('--i', String(index));
-      span.textContent = ch === ' ' ? ' ' : ch;
-      el.appendChild(span);
-    });
-    el.dataset.split = '1';
-  });
-
-  // Quiet reveal for static blocks.
-  const targets = Array.from(document.querySelectorAll(
-    '.home-panel, .grid > .card, .section-head, .table-wrap, .queue-card, footer'
-  ));
-  targets.forEach((el, index) => {
-    if (el.hasAttribute('data-reveal')) return;
-    el.setAttribute('data-reveal', '');
-    el.style.transitionDelay = Math.min(index * 28, 240) + 'ms';
-  });
-  if (!reduce && 'IntersectionObserver' in window) {
-    const io = new IntersectionObserver((entries) => {
-      entries.forEach((entry) => {
-        if (entry.isIntersecting) {
-          entry.target.classList.add('is-visible');
-          io.unobserve(entry.target);
-        }
-      });
-    }, { rootMargin: '0px 0px -12% 0px', threshold: 0.08 });
-    targets.forEach((el) => io.observe(el));
-  } else {
-    targets.forEach((el) => el.classList.add('is-visible'));
-  }
-
-  // Lightweight drifting constellation; no external libraries.
-  const canvas = document.getElementById('bg-canvas');
-  if (!canvas || !canvas.getContext) return;
-  const ctx = canvas.getContext('2d');
-  let width = 0;
-  let height = 0;
-  let points = [];
-  let raf = 0;
-
-  function resize() {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    width = window.innerWidth;
-    height = window.innerHeight;
-    canvas.width = Math.floor(width * dpr);
-    canvas.height = Math.floor(height * dpr);
-    canvas.style.width = width + 'px';
-    canvas.style.height = height + 'px';
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    const count = Math.min(72, Math.max(26, Math.floor(width / 24)));
-    points = Array.from({ length: count }, () => ({
-      x: Math.random() * width,
-      y: Math.random() * height,
-      vx: (Math.random() - 0.5) * 0.18,
-      vy: (Math.random() - 0.5) * 0.18,
-      r: Math.random() * 1.3 + 0.35
-    }));
-  }
-
-  function draw() {
-    ctx.clearRect(0, 0, width, height);
-    for (const p of points) {
-      if (!reduce) {
-        p.x += p.vx;
-        p.y += p.vy;
-        if (p.x < 0 || p.x > width) p.vx *= -1;
-        if (p.y < 0 || p.y > height) p.vy *= -1;
-      }
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
-      ctx.fillStyle = 'rgba(243,239,230,.34)';
-      ctx.fill();
-    }
-    for (let i = 0; i < points.length; i += 1) {
-      for (let j = i + 1; j < points.length; j += 1) {
-        const a = points[i];
-        const b = points[j];
-        const distance = Math.hypot(a.x - b.x, a.y - b.y);
-        if (distance > 124) continue;
-        ctx.strokeStyle = 'rgba(243,239,230,' + (0.055 * (1 - distance / 124)).toFixed(3) + ')';
-        ctx.lineWidth = 0.5;
-        ctx.beginPath();
-        ctx.moveTo(a.x, a.y);
-        ctx.lineTo(b.x, b.y);
-        ctx.stroke();
-      }
-    }
-    if (!reduce) raf = requestAnimationFrame(draw);
-  }
-
-  resize();
-  draw();
-  window.addEventListener('resize', () => {
-    cancelAnimationFrame(raf);
-    resize();
-    draw();
-  }, { passive: true });
-})();
-</script>
 </body>
 </html>
 """
@@ -2346,16 +2497,15 @@ _LOGIN_CSS = """
 --accent:#3056d3;--danger:#c93c4b;--radius:18px}
 *{box-sizing:border-box}
 body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
-background:radial-gradient(900px 420px at 15% 0,#dbe6ff 0,transparent 60%),
-radial-gradient(700px 380px at 90% 100%,#d9f4ef 0,transparent 55%),var(--bg);
-color:var(--ink);font-family:"Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans SC",sans-serif;
+background:var(--bg);color:var(--ink);
+font-family:"Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans SC",sans-serif;
 padding:28px 18px}
 .card{width:100%;max-width:420px;background:var(--card);border:1px solid var(--line);
-border-radius:var(--radius);box-shadow:0 22px 60px rgba(20,32,58,.16);overflow:hidden}
-.head{background:linear-gradient(135deg,#0f172a,#172554);color:#fff;padding:26px 28px 22px}
-.head .eyebrow{font-size:11px;letter-spacing:.22em;text-transform:uppercase;color:#9fb4ef;font-weight:700}
-.head h1{margin:8px 0 4px;font-size:24px}
-.head p{margin:0;color:#c8d6ff;font-size:13px}
+border-radius:var(--radius);box-shadow:0 18px 48px rgba(20,32,58,.1);overflow:hidden}
+.head{background:#fff;border-bottom:1px solid var(--line);color:var(--ink);padding:26px 28px 22px}
+.head .eyebrow{font-size:11px;letter-spacing:.22em;text-transform:uppercase;color:var(--accent);font-weight:700}
+.head h1{margin:8px 0 4px;font-size:24px;font-family:Georgia,"Noto Serif SC",serif}
+.head p{margin:0;color:var(--muted);font-size:13px}
 form{padding:24px 28px 8px;display:grid;gap:14px}
 label{display:grid;gap:6px;font-size:13px;color:var(--muted);font-weight:600}
 input{border:1px solid var(--line);border-radius:10px;padding:11px 12px;font:inherit;
@@ -2370,44 +2520,12 @@ padding:10px 12px;font-size:13px;line-height:1.5}
 .hint{padding:0 28px 20px;font-size:12px;color:var(--muted);line-height:1.65}
 .hint code{background:#f1f4fa;padding:1px 5px;border-radius:4px;color:#2c4bb3}
 .foot{padding:14px 28px 22px;color:var(--muted);font-size:11.5px;border-top:1px solid var(--line)}
+.foot a{color:var(--accent)}
 .opt{font-weight:400;color:var(--muted)}
 .reviewer-login{margin:0 28px 4px;border-top:1px solid var(--line);padding-top:14px}
 .reviewer-login summary{cursor:pointer;font-size:13px;font-weight:700;color:var(--ink)}
 .reviewer-login form{padding:14px 0 0}
 .reviewer-login .hint{padding:10px 0 0}
-
-/* Editorial dark login — original implementation. */
-:root{--ink:#f3efe6;--muted:#98938a;--line:rgba(243,239,230,.15);--bg:#050505;
-  --serif:"Iowan Old Style","Palatino Linotype","Noto Serif SC","Songti SC","STSong",serif;
-  --sans:"Inter","Helvetica Neue","PingFang SC","Microsoft YaHei","Noto Sans SC",sans-serif}
-body{background:var(--bg);color:var(--ink);font-family:var(--sans);
-  background-image:radial-gradient(760px 520px at 12% 0%,rgba(255,255,255,.06),transparent 68%),
-  radial-gradient(620px 460px at 92% 100%,rgba(201,164,107,.06),transparent 66%)}
-.card{background:rgba(255,255,255,.025);border:1px solid var(--line);border-radius:24px;
-  box-shadow:0 40px 90px rgba(0,0,0,.45);backdrop-filter:blur(14px);
-  animation:cardIn .9s cubic-bezier(.19,1,.22,1) both}
-.head{background:none;border-bottom:1px solid var(--line);padding:34px 32px 26px;color:var(--ink)}
-.head .eyebrow{color:var(--muted);font-size:9.5px;letter-spacing:.26em;font-weight:500}
-.head h1{font-family:var(--serif);font-weight:400;font-size:34px;letter-spacing:-.03em;margin:14px 0 6px}
-.head p{color:var(--muted);font-size:11.5px;letter-spacing:.06em}
-form{padding:26px 32px 10px}
-label{color:var(--muted);font-size:9.5px;letter-spacing:.16em;text-transform:uppercase;font-weight:500}
-input{background:rgba(255,255,255,.03);border:1px solid var(--line);border-radius:10px;
-  color:var(--ink);padding:13px 14px}
-input:focus{outline:1px solid var(--ink);border-color:var(--ink)}
-.btn{background:rgba(243,239,230,.08);color:var(--ink);border:1px solid var(--line);
-  border-radius:999px;font-weight:600;letter-spacing:.05em;
-  padding:13px 18px;transition:transform .3s,background .3s,border-color .3s}
-.btn:hover{background:rgba(243,239,230,.16);border-color:rgba(243,239,230,.34);
-  filter:none;transform:translateY(-1px)}
-.error{background:rgba(217,133,133,.12);color:#e3a3a3;border:1px solid rgba(217,133,133,.28)}
-.hint{color:var(--muted);font-size:10.5px;line-height:1.8}
-.hint code{background:rgba(255,255,255,.06);color:var(--ink)}
-.foot{border-top:1px solid var(--line);color:var(--muted);font-size:10px;letter-spacing:.06em}
-.reviewer-login{border-top-color:var(--line)}
-.reviewer-login summary{color:var(--ink);font-weight:500;letter-spacing:.04em}
-@keyframes cardIn{from{opacity:0;transform:translateY(26px)}to{opacity:1;transform:none}}
-@media(prefers-reduced-motion:reduce){.card{animation:none}}
 
 """
 
@@ -2447,7 +2565,8 @@ _LOGIN_HTML = """<!doctype html>
   </form>
   __REVIEWER_LOGIN__
   <div class="hint">__SETUP_HINT__</div>
-  <div class="foot">连续失败会触发账号锁定与 IP 限速；所有登录事件均记录审计日志。</div>
+  <div class="foot">连续失败会触发账号锁定与 IP 限速；所有登录事件均记录审计日志。<br>
+  开源地址：<a href="https://github.com/Srusru6/Check-Mentor-finnal" target="_blank" rel="noopener">GitHub · Srusru6/Check-Mentor-finnal</a></div>
 </main>
 </body>
 </html>"""
@@ -2487,7 +2606,7 @@ def _render_login_page(
             '<button class="btn" type="submit">进入审核</button>'
             "</form>"
             '<div class="hint">审核账号只能查看报告、个人主页、数据看板与提交对比，'
-            "并提交审核意见或修改建议；修改建议需管理员审核后才会写入报告。"
+            "并提交审核意见。报告修改由审核编辑在“编辑报告”中完成。"
             "</div></details>"
         )
     replacements = {
@@ -2505,6 +2624,32 @@ def _render_login_page(
     if retry_after:
         response.headers["Retry-After"] = str(max(1, int(retry_after)))
     return response
+
+
+def _site_nav(
+    *, is_reviewer: bool, page: str, is_admin: bool = False, is_editor: bool = False
+) -> str:
+    """渲染顶部主导航；审核账号不显示上传入口。"""
+    items: list[tuple[str, str, str, bool]] = [("/", "导师主页", "gallery", False)]
+    if not is_reviewer and not is_editor:
+        items.append(("/upload", "上传生成", "upload", False))
+    items.append(("/review", "审核", "review", False))
+    if is_admin:
+        items.append(("/admin/users", "用户管理", "users", False))
+    items.append((GITHUB_URL, "GitHub", "", True))
+    links: list[str] = []
+    for href, label, key, external in items:
+        attrs = ' target="_blank" rel="noopener"' if external else ""
+        active = (
+            ' class="active" aria-current="page"'
+            if key and key == page
+            else ""
+        )
+        links.append(
+            f'<a href="{html.escape(href, quote=True)}"{active}{attrs}>'
+            f"{html.escape(label)}</a>"
+        )
+    return "".join(links)
 
 
 def _account_block(request: Request, settings: Settings) -> str:
@@ -2540,9 +2685,11 @@ def _account_block(request: Request, settings: Settings) -> str:
 _REPORT_CSS = """
 body{margin:0;background:#f4f6fb;color:#14203a;line-height:1.75;
 font-family:"Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans SC",sans-serif}
-header{background:linear-gradient(135deg,#0f172a,#172554);color:#fff;padding:22px clamp(18px,6vw,64px)}
-header a{color:#c8d6ff;text-decoration:none;margin-right:16px;font-size:13px}
-header h1{margin:8px 0 0;font-size:clamp(22px,3vw,32px)}
+header{background:#fff;border-bottom:1px solid #e4e9f2;color:#14203a;
+padding:22px clamp(18px,6vw,64px)}
+header a{color:#64708a;text-decoration:none;margin-right:16px;font-size:13px}
+header a:hover{color:#3056d3}
+header h1{margin:8px 0 0;font-size:clamp(22px,3vw,32px);font-family:Georgia,"Noto Serif SC",serif}
 main{max-width:900px;margin:26px auto;background:#fff;border:1px solid #e4e9f2;
 border-radius:18px;padding:clamp(20px,5vw,52px);box-shadow:0 10px 30px rgba(20,32,58,.07)}
 .report-body h1{font-size:28px;border-bottom:2px solid #e4e9f2;padding-bottom:10px}
@@ -2562,92 +2709,1127 @@ border-radius:18px;padding:clamp(20px,5vw,52px);box-shadow:0 10px 30px rgba(20,3
 .report-body img{max-width:100%}
 @media print{header{display:none}main{border:0;box-shadow:none;margin:0;padding:0}}
 
-/* Editorial reading theme — original implementation. */
-:root{--ink:#f3efe6;--muted:#98938a;--line:rgba(243,239,230,.15);--bg:#050505;
-  --serif:"Iowan Old Style","Palatino Linotype","Noto Serif SC","Songti SC","STSong",serif;
-  --sans:"Inter","Helvetica Neue","PingFang SC","Microsoft YaHei","Noto Sans SC",sans-serif}
-html{scroll-behavior:smooth}
-::selection{background:#f3efe6;color:#050505}
-body{background:var(--bg);color:var(--ink);font-family:var(--sans);line-height:1.95;font-size:15.5px;
-  -webkit-font-smoothing:antialiased}
-body::before{content:"";position:fixed;inset:0;pointer-events:none;z-index:-1;
-  background:radial-gradient(800px 520px at 14% 0%,rgba(255,255,255,.06),transparent 68%),
-  radial-gradient(660px 420px at 92% 20%,rgba(201,164,107,.05),transparent 66%)}
-.read-progress{position:fixed;left:0;top:0;width:100%;height:2px;background:var(--ink);z-index:100;
-  transform-origin:left;transform:scaleX(0);animation:readProgress linear both;
-  animation-timeline:scroll(root block)}
-@keyframes readProgress{from{transform:scaleX(0)}to{transform:scaleX(1)}}
-header{position:relative;max-width:980px;margin:0 auto;background:none;color:var(--ink);
-  padding:96px clamp(20px,5vw,56px) 28px}
-header a{color:var(--muted);font-size:10px;letter-spacing:.16em;text-transform:uppercase;
-  margin-right:22px;transition:color .3s}
-header a:hover{color:var(--ink);text-decoration:none}
-header h1{font-family:var(--serif);font-weight:400;font-size:clamp(40px,6vw,78px);line-height:.98;
-  letter-spacing:-.035em;margin:32px 0 10px}
-.report-teacher{color:var(--muted);font-size:12px;letter-spacing:.2em;text-transform:uppercase;margin:0}
-main{max-width:860px;margin:26px auto 90px;background:rgba(255,255,255,.022);
-  border:1px solid var(--line);border-radius:24px;padding:clamp(26px,5vw,64px);
-  box-shadow:0 40px 90px rgba(0,0,0,.36);backdrop-filter:blur(8px)}
-.report-body{font-size:15.5px;color:#d8d4cb}
-.report-body h1{font-family:var(--serif);font-weight:400;font-size:clamp(30px,4vw,46px);line-height:1.2;
-  letter-spacing:-.025em;border-bottom:1px solid var(--line);padding-bottom:18px;margin:0 0 30px}
-.report-body h2{font-family:var(--serif);font-weight:400;font-size:clamp(24px,3vw,34px);
-  letter-spacing:-.02em;margin-top:52px;line-height:1.25}
-.report-body h3{font-family:var(--serif);font-weight:400;font-size:21px;margin-top:34px;color:var(--ink)}
-.report-body p{margin:0 0 1.35em}
-.report-body > p:first-of-type::first-letter{font-family:var(--serif);float:left;font-size:4.1em;
-  line-height:.78;padding:8px 12px 0 0;color:var(--warm)}
-.report-body a{color:var(--ink);border-bottom:1px solid rgba(243,239,230,.35)}
-.report-body a:hover{text-decoration:none;border-bottom-color:var(--ink)}
-.report-body sup.footnote-ref a{color:var(--warm);border:0;font-weight:500}
-.report-body .footnote{margin-top:52px;border-top:1px solid var(--line);padding-top:18px;
-  font-size:11.5px;color:var(--muted)}
-.report-body .footnote ol{padding-left:20px}
-.report-body .footnote li{margin:9px 0;line-height:1.7}
-.report-body a.footnote-backref{border:0;margin-left:4px;color:var(--muted)}
-.report-body table{border-collapse:collapse;width:100%;margin:22px 0;font-size:12.5px}
-.report-body th,.report-body td{border:1px solid var(--line);padding:10px 12px;text-align:left}
-.report-body th{background:rgba(255,255,255,.04);font-weight:500;letter-spacing:.08em}
-.report-body code{background:rgba(255,255,255,.06);padding:2px 6px;border-radius:4px;font-size:.9em}
-.report-body pre{background:rgba(255,255,255,.045);padding:18px;border-radius:12px;overflow:auto;
-  border:1px solid var(--line)}
-.report-body blockquote{margin:22px 0;padding:16px 22px;border-left:2px solid var(--warm);
-  background:rgba(201,164,107,.06);color:#d8d4cb;border-radius:0 12px 12px 0}
-.report-body img{max-width:100%;border-radius:12px}
-.report-body ul,.report-body ol{padding-left:24px}
-.report-body li{margin:6px 0}
-@supports(animation-timeline:view()){
-  .report-body h2{animation:headingRise both;animation-timeline:view();animation-range:entry 0% cover 18%}
-}
-@keyframes headingRise{from{opacity:0;transform:translateY(16px)}to{opacity:1;transform:none}}
-@media(max-width:640px){
-  header{padding-top:70px}
-  main{border-radius:18px;margin:16px 12px 60px}
-  .report-body{font-size:14.5px}
-}
-@media print{
-  body{background:#fff;color:#111}
-  body::before,.read-progress{display:none}
-  header{display:none}
-  main{background:#fff;border:0;box-shadow:none;margin:0;padding:0;max-width:none}
-  .report-body h1,.report-body h2,.report-body h3{color:#111}
-}
-
 """
 
 
-def _report_page(teacher: str, text: str) -> str:
-    # 报告可能包含教师提交的原文，先转义尖括号，禁止注入原始 HTML
-    safe_text = text.replace("<", "&lt;").replace(">", "&gt;")
+def _markdown_report_html(text: str) -> str:
+    """把报告 Markdown 渲染为安全的 HTML（保留脚注）。"""
+    safe_text = str(text or "").replace("<", "&lt;").replace(">", "&gt;")
     try:
         import markdown as markdown_lib
 
-        body = markdown_lib.markdown(
+        return markdown_lib.markdown(
             safe_text,
             extensions=["tables", "fenced_code", "sane_lists", "footnotes"],
         )
     except Exception:
-        body = f"<pre>{html.escape(safe_text)}</pre>"
+        return f"<pre>{html.escape(safe_text)}</pre>"
+
+
+def _current_author(request: Request) -> str:
+    user = getattr(request.state, "user", None)
+    if user is not None:
+        return str(getattr(user, "username", "") or "unknown")
+    if getattr(request.state, "auth_via", "") == "token":
+        return "token"
+    return "local"
+
+
+def _write_report_atomic(root: Path, teacher: str, content: str) -> Path:
+    target = _artifact_path(root, teacher, f"{teacher}{REPORT_SUFFIX}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex[:8]}.tmp")
+    tmp.write_text(content, encoding="utf-8")
+    os.replace(tmp, target)
+    return target
+
+
+def _refresh_homepage_after_report(settings: Settings, teacher: str) -> None:
+    """报告修改后，轻量重渲染已存在的主页（不调用模型）。"""
+    data_root = settings.workspace / "data" / teacher
+    content_path = data_root / HOMEPAGE_CONTENT_FILENAME
+    if not content_path.is_file():
+        return
+    try:
+        existing = json.loads(content_path.read_text(encoding="utf-8"))
+        if existing.get("schema_version") != HOMEPAGE_SCHEMA_VERSION:
+            return
+    except Exception:
+        return
+    try:
+        build_homepage(
+            teacher,
+            workspace_root=settings.workspace,
+            refresh=False,
+            include_web=False,
+            use_llm=False,
+        )
+    except Exception:
+        logger.warning("Report updated but homepage refresh failed: %s", teacher, exc_info=True)
+
+
+_EDITOR_CSS = """
+:root{
+  --ink:#162033;--muted:#5f6b7f;--line:#e2e6ee;--bg:#f5f6f8;--card:#fff;
+  --accent:#1f4e79;--accent-soft:#eef3f9;--green:#166534;--warn:#9a5b13;
+  --danger:#a12a2a;--sans:"Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans SC",sans-serif;
+  --serif:"Noto Serif SC","Songti SC","STSong",Georgia,serif;
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;display:flex;flex-direction:column;background:var(--bg);color:var(--ink);
+  font-family:var(--sans);font-size:14px;overflow:hidden}
+a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
+.ed-bar{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;
+  padding:10px 18px;background:#fff;border-bottom:1px solid var(--line);z-index:20}
+.ed-bar-left{display:flex;align-items:center;gap:12px;flex-wrap:wrap;min-width:0}
+.ed-back{font-size:12.5px;color:var(--muted)}
+.ed-title{font-family:var(--serif);font-size:17px;font-weight:600}
+.ed-author{font-size:11.5px;color:var(--accent);background:var(--accent-soft);
+  border:1px solid #d6e2ee;border-radius:999px;padding:3px 9px;white-space:nowrap}
+.ed-version{font-size:11.5px;color:var(--muted)}
+.ed-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:8px 14px;
+  border:1px solid var(--accent);border-radius:8px;background:var(--accent);color:#fff;
+  font:inherit;font-size:12.5px;font-weight:600;cursor:pointer;transition:.15s}
+.btn:hover{background:#163a5c;text-decoration:none}
+.btn:disabled{opacity:.55;cursor:not-allowed}
+.btn.ghost{background:#fff;color:var(--accent);border-color:var(--line)}
+.btn.ghost:hover{background:var(--accent-soft);border-color:#c7d4e2}
+.ed-main{flex:1;min-height:0;display:grid;
+  grid-template-columns:280px minmax(0,1fr) minmax(0,1fr) 340px}
+.ed-main.hide-left{grid-template-columns:minmax(0,1fr) minmax(0,1fr) 340px}
+.ed-main.hide-left .ed-submission{display:none}
+.ed-main.hide-right{grid-template-columns:280px minmax(0,1fr) minmax(0,1fr)}
+.ed-main.hide-right .ai-sidebar{display:none}
+.ed-main.hide-left.hide-right{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+.ed-submission{display:flex;flex-direction:column;min-width:0;min-height:0;background:#fff;
+  border-right:1px solid var(--line)}
+.sub-head{padding:9px 11px;border-bottom:1px solid var(--line);flex:0 0 auto}
+.sub-tabs{display:flex;gap:4px;background:#f1f5f9;border-radius:8px;padding:3px}
+.sub-tab{border:0;background:transparent;color:var(--muted);font:inherit;font-size:11.5px;
+  font-weight:600;padding:5px 8px;border-radius:6px;cursor:pointer;flex:1}
+.sub-tab.active{background:#fff;color:var(--accent);box-shadow:0 1px 2px rgba(16,24,40,.08)}
+.sub-body{flex:1;min-height:0;overflow:auto;padding:12px 13px 20px}
+.sub-body[hidden]{display:none}
+.sub-meta{font-size:10.5px;color:var(--muted);margin:0 0 10px;word-break:break-word}
+.sub-note{font-size:10.5px;color:var(--muted);line-height:1.55;margin:14px 0 0;
+  padding-top:10px;border-top:1px solid var(--line)}
+.sub-empty{padding:18px 4px;color:var(--muted);font-size:12px;line-height:1.7}
+.sub-block{border-bottom:1px solid var(--line);padding-bottom:12px;margin-bottom:12px}
+.sub-block:last-of-type{border-bottom:0;margin-bottom:0;padding-bottom:0}
+.sub-block h3{margin:0 0 6px;font-size:12px;letter-spacing:.04em;color:var(--accent);
+  text-transform:uppercase}
+.sub-block p{font-size:12px;line-height:1.7;color:#33415c;margin:0 0 8px}
+.sub-block ul,.sub-block ol{padding-left:18px;margin:0 0 8px}
+.sub-block li{font-size:12px;line-height:1.65;color:#33415c;margin:3px 0}
+.sub-block h4,.sub-block h5{margin:12px 0 5px;font-size:12px;color:var(--ink)}
+.ref-list{padding-left:18px;margin:0}
+.ref-list li{margin:0 0 10px;font-size:12px;line-height:1.55;color:#33415c}
+.ref-title{word-break:break-word}
+.ref-title a{color:var(--accent)}
+.ref-meta{font-size:10.5px;color:var(--muted);margin-top:2px}
+.ed-pane{display:flex;flex-direction:column;min-width:0;min-height:0;border-right:1px solid var(--line);background:#fff}
+.ed-toolbar{display:flex;align-items:center;gap:4px;flex-wrap:wrap;padding:8px 12px;
+  border-bottom:1px solid var(--line);background:#fafbfd}
+.ed-toolbar button{border:1px solid transparent;background:transparent;color:var(--ink);
+  border-radius:6px;padding:5px 9px;font:inherit;font-size:12px;font-weight:600;cursor:pointer}
+.ed-toolbar button:hover{background:var(--accent-soft);border-color:#d6e2ee}
+.ed-toolbar .sep{width:1px;height:20px;background:var(--line);margin:0 4px}
+#editor{flex:1;min-height:0;width:100%;border:0;resize:none;padding:20px 22px;
+  font:13.5px/1.8 ui-monospace,"SFMono-Regular",Consolas,"Liberation Mono",monospace;
+  color:#1c2738;background:#fff;outline:none;tab-size:2}
+.ed-status{display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:7px 14px;border-top:1px solid var(--line);background:#fafbfd;
+  color:var(--muted);font-size:11.5px}
+.ed-status .warn{color:var(--warn);font-weight:600}.ed-status .ok{color:var(--green);font-weight:600}
+.ed-preview-pane{display:flex;flex-direction:column;min-width:0;min-height:0;background:#f8fafc}
+.ed-preview-head{display:flex;justify-content:space-between;align-items:center;
+  padding:9px 18px;border-bottom:1px solid var(--line);background:#fff;
+  font-size:12px;color:var(--muted);font-weight:600}
+.ed-preview{flex:1;overflow:auto;padding:26px clamp(18px,3vw,40px) 60px}
+.ed-preview h1{font-family:var(--serif);font-size:28px;line-height:1.3;margin:0 0 18px;
+  padding-bottom:10px;border-bottom:1px solid var(--line)}
+.ed-preview h2{font-family:var(--serif);font-size:21px;margin:30px 0 12px;line-height:1.35}
+.ed-preview h3{font-size:16.5px;margin:22px 0 8px}
+.ed-preview p{margin:0 0 12px;line-height:1.85;color:#273348}
+.ed-preview ul,.ed-preview ol{padding-left:22px;margin:0 0 14px}
+.ed-preview li{margin:5px 0;line-height:1.75}
+.ed-preview blockquote{margin:14px 0;padding:10px 16px;border-left:3px solid var(--accent);
+  background:var(--accent-soft);color:#33445c}
+.ed-preview table{border-collapse:collapse;width:100%;margin:14px 0;font-size:12.5px}
+.ed-preview th,.ed-preview td{border:1px solid var(--line);padding:7px 9px;text-align:left}
+.ed-preview code{background:#eef2f7;border-radius:4px;padding:1px 5px;font-size:.92em}
+.ed-preview pre{background:#eef2f7;border-radius:8px;padding:12px;overflow:auto}
+.ed-preview a{color:var(--accent)}
+.ed-preview .footnote{border-top:1px solid var(--line);margin-top:28px;padding-top:10px;
+  font-size:12px;color:var(--muted)}
+.ai-sidebar{display:flex;flex-direction:column;min-width:0;min-height:0;
+  background:#fff;border-left:1px solid var(--line)}
+.ai-head{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;
+  padding:10px 13px;border-bottom:1px solid var(--line);flex:0 0 auto}
+.ai-head h2{margin:0;font-family:var(--serif);font-size:16px;font-weight:600}
+.ai-head .ai-context{display:block;margin-top:2px;color:var(--muted);font-size:10.5px}
+.ai-thread{flex:1;min-height:0;overflow:auto;padding:12px;background:#fbfcfe;
+  display:flex;flex-direction:column;gap:10px}
+.ai-msg{border-radius:10px;padding:9px 11px;font-size:12.5px;line-height:1.65;
+  word-break:break-word}
+.ai-msg.user{align-self:flex-end;max-width:92%;background:var(--accent);color:#fff;
+  border-bottom-right-radius:3px}
+.ai-msg.assistant{align-self:stretch;background:#fff;border:1px solid var(--line);
+  color:var(--ink);border-bottom-left-radius:3px}
+.ai-msg .meta{font-size:10px;letter-spacing:.08em;text-transform:uppercase;
+  color:var(--muted);margin-bottom:4px}
+.ai-msg.user .meta{color:rgba(255,255,255,.72)}
+.ai-msg .diff{max-height:220px;overflow:auto;border:1px solid var(--line);
+  border-radius:7px;margin-top:8px;background:#fff;
+  font:11px/1.55 ui-monospace,Consolas,monospace}
+.ai-msg .diff-line{padding:1px 8px;white-space:pre-wrap;word-break:break-word}
+.ai-msg .diff-add{background:#e6ffec;color:#0a5c2b}
+.ai-msg .diff-del{background:#ffebe9;color:#8a1c1c}
+.ai-msg .diff-meta{background:#f1f5f9;color:#47607a;font-weight:600}
+.ai-msg .diff-context{color:#4b5563}
+.ai-msg .actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+.ai-msg .actions .btn{padding:5px 9px;font-size:11px}
+.ai-compose{border-top:1px solid var(--line);padding:10px 12px;background:#fff;flex:0 0 auto}
+.ai-compose textarea{width:100%;min-height:62px;max-height:140px;resize:vertical;
+  border:1px solid var(--line);border-radius:8px;padding:8px 10px;font:inherit;
+  font-size:12.5px;line-height:1.55}
+.ai-compose .row{display:flex;justify-content:space-between;align-items:center;
+  gap:8px;margin-top:7px}
+.ai-status{font-size:11px;color:var(--muted);line-height:1.4}
+@media(max-width:1350px){
+  .ed-main{grid-template-columns:260px minmax(0,1fr) minmax(0,1fr);
+    grid-template-rows:minmax(0,1fr) 300px}
+  .ai-sidebar{grid-column:1/-1;border-left:0;border-top:1px solid var(--line)}
+  .ed-main.hide-left{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+  .ed-main.hide-right{grid-template-columns:260px minmax(0,1fr) minmax(0,1fr);
+    grid-template-rows:minmax(0,1fr)}
+}
+@media(max-width:1000px){
+  .ed-main{grid-template-columns:260px minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto 300px}
+  .ed-preview-pane{grid-column:1/-1}
+  .ai-sidebar{grid-column:1/-1}
+  .ed-main.hide-left{grid-template-columns:minmax(0,1fr)}
+  .ed-main.hide-right{grid-template-columns:260px minmax(0,1fr);
+    grid-template-rows:minmax(0,1fr) auto}
+}
+@media(max-width:900px){
+  body{overflow:auto}
+  .ed-main{grid-template-columns:1fr;grid-template-rows:45vh auto auto auto}
+  .ed-pane{border-right:0;border-bottom:1px solid var(--line)}
+  .ed-submission{border-right:0;border-bottom:1px solid var(--line);max-height:45vh}
+  .ed-preview{min-height:40vh}
+  .ai-sidebar{grid-column:auto}
+  .ai-thread{max-height:50vh}
+  .ed-main.hide-left,.ed-main.hide-right,.ed-main.hide-left.hide-right{
+    grid-template-columns:1fr}
+}
+"""
+
+_EDITOR_HTML = r"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="csrf-token" content="__CSRF__">
+<title>编辑报告 · __TEACHER_TEXT__</title>
+<style>__CSS__</style>
+</head>
+<body data-teacher="__TEACHER_ATTR__" data-version="__VERSION__" data-auth-mode="__AUTH_MODE__">
+<header class="ed-bar">
+  <div class="ed-bar-left">
+    <a class="ed-back" href="__REVIEW_URL__">← 返回阅读模式</a>
+    <span class="ed-title">__TEACHER_TEXT__ · 报告编辑</span>
+    <span class="ed-author">署名：__USERNAME__</span>
+    <span class="ed-version" id="version-label">当前 v__VERSION__</span>
+  </div>
+  <div class="ed-actions">
+    <button class="btn ghost" id="toggle-left" type="button" aria-pressed="true">资料栏</button>
+    <button class="btn ghost" id="toggle-right" type="button" aria-pressed="true">AI 栏</button>
+    <a class="btn ghost" href="__VERSIONS_URL__">版本历史</a>
+    <a class="btn ghost" href="__SKILL_URL__">下载 Skill</a>
+    <button class="btn" id="save-btn" type="button">保存新版本</button>
+  </div>
+</header>
+<main class="ed-main" id="ed-main">
+  __SUBMISSION_SIDEBAR__
+  <section class="ed-pane">
+    <div class="ed-toolbar" role="toolbar" aria-label="Markdown 格式工具">
+      <button type="button" data-fmt="h1">H1</button>
+      <button type="button" data-fmt="h2">H2</button>
+      <button type="button" data-fmt="h3">H3</button>
+      <span class="sep"></span>
+      <button type="button" data-fmt="bold"><b>B</b></button>
+      <button type="button" data-fmt="italic"><i>I</i></button>
+      <button type="button" data-fmt="code">代码</button>
+      <span class="sep"></span>
+      <button type="button" data-fmt="ul">列表</button>
+      <button type="button" data-fmt="ol">编号</button>
+      <button type="button" data-fmt="quote">引用</button>
+      <button type="button" data-fmt="link">链接</button>
+      <button type="button" data-fmt="table">表格</button>
+      <button type="button" data-fmt="hr">分隔线</button>
+    </div>
+    <textarea id="editor" spellcheck="false">__REPORT_ESCAPED__</textarea>
+    <div class="ed-status">
+      <span id="save-status">已加载 v__VERSION__ · 编辑者 __USERNAME__</span>
+      <span id="word-count"></span>
+    </div>
+  </section>
+  <section class="ed-preview-pane">
+    <div class="ed-preview-head"><span>实时预览</span><span>服务端 Markdown 渲染</span></div>
+    <div class="ed-preview" id="preview">__PREVIEW_HTML__</div>
+  </section>
+  <aside class="ai-sidebar" aria-label="AI 协同修改">
+    <div class="ai-head">
+      <div>
+        <h2>AI 协同修改</h2>
+        <span class="ai-context">已载入教师 Skill 材料 · 修改不会自动保存</span>
+      </div>
+      <button class="btn ghost small" id="ai-clear" type="button">清空</button>
+    </div>
+    <div class="ai-thread" id="ai-thread" aria-live="polite">
+      <div class="ai-msg assistant">
+        <div class="meta">AI</div>
+        我会结合该教师的提交说明、论文摘录、分析日志和当前报告进行修改。请描述你希望调整的内容；生成后可以先看差异，再决定是否替换编辑器内容。
+      </div>
+    </div>
+    <div class="ai-compose">
+      <textarea id="ai-instruction" placeholder="例如：把“领域前沿与热点问题”压缩到两段，保留所有 [^n] 引用，不要改动教授寄语和附录。"></textarea>
+      <div class="row">
+        <span class="ai-status" id="ai-status"></span>
+        <button class="btn" type="button" id="ai-run">发送</button>
+      </div>
+    </div>
+  </aside>
+</main>
+
+<script nonce="__NONCE__">
+(function () {
+  const $ = (id) => document.getElementById(id);
+  const teacher = document.body.dataset.teacher || '';
+  const username = __USERNAME_JS__;
+  const CSRF = (document.querySelector('meta[name="csrf-token"]') || {}).content || '';
+  const editor = $('editor');
+  const preview = $('preview');
+  const saveBtn = $('save-btn');
+  const saveStatus = $('save-status');
+  const wordCount = $('word-count');
+  const draftKey = 'cm_report_draft_' + teacher;
+  let version = Number(document.body.dataset.version || 0);
+  let dirty = false;
+  let previewTimer = 0;
+  let pendingKind = 'edit';
+
+  function headers() {
+    return Object.assign(
+      { 'Content-Type': 'application/json' },
+      CSRF ? { 'X-CSRF-Token': CSRF } : {}
+    );
+  }
+  async function api(path, options) {
+    const res = await fetch(path, options || {});
+    let data = {};
+    try { data = await res.json(); } catch (err) { /* ignore */ }
+    if (!res.ok) {
+      const error = new Error((data && data.detail) || ('请求失败 HTTP ' + res.status));
+      error.status = res.status;
+      error.data = data;
+      throw error;
+    }
+    return data;
+  }
+  function setStatus(text, cls) {
+    saveStatus.textContent = text;
+    saveStatus.className = cls || '';
+  }
+  function updateCount() {
+    const chars = editor.value.length;
+    wordCount.textContent = chars + ' 字符 · ' + editor.value.split(/\n/).length + ' 行';
+  }
+  function markDirty() {
+    dirty = true;
+    setStatus('有未保存修改', 'warn');
+    updateCount();
+    localStorage.setItem(draftKey, editor.value);
+    schedulePreview();
+  }
+  function schedulePreview() {
+    clearTimeout(previewTimer);
+    previewTimer = setTimeout(refreshPreview, 350);
+  }
+  async function refreshPreview() {
+    if (!editor.value.trim()) { preview.innerHTML = ''; return; }
+    try {
+      const data = await api('/api/reports/' + encodeURIComponent(teacher) + '/preview', {
+        method: 'POST', headers: headers(),
+        body: JSON.stringify({ content: editor.value })
+      });
+      preview.innerHTML = data.html || '';
+    } catch (err) {
+      preview.innerHTML = '<p style="color:#a12a2a">预览失败：' + esc(err.message) + '</p>';
+    }
+  }
+  function esc(value) {
+    return String(value == null ? '' : value).replace(/[&<>"']/g, (ch) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[ch]));
+  }
+  function wrap(before, after, placeholder) {
+    const start = editor.selectionStart;
+    const end = editor.selectionEnd;
+    const selected = editor.value.slice(start, end) || placeholder || '';
+    editor.setRangeText(before + selected + after, start, end, 'end');
+    editor.focus();
+    markDirty();
+  }
+  function prefixLines(prefix) {
+    const start = editor.selectionStart;
+    const end = editor.selectionEnd;
+    const lineStart = editor.value.lastIndexOf('\n', start - 1) + 1;
+    const lineEndIdx = editor.value.indexOf('\n', end);
+    const lineEnd = lineEndIdx === -1 ? editor.value.length : lineEndIdx;
+    const block = editor.value.slice(lineStart, lineEnd);
+    const changed = block.split('\n').map((line) => prefix + line).join('\n');
+    editor.setRangeText(changed, lineStart, lineEnd, 'end');
+    editor.focus();
+    markDirty();
+  }
+  function applyFormat(fmt) {
+    if (fmt === 'h1') prefixLines('# ');
+    else if (fmt === 'h2') prefixLines('## ');
+    else if (fmt === 'h3') prefixLines('### ');
+    else if (fmt === 'bold') wrap('**', '**', '加粗文字');
+    else if (fmt === 'italic') wrap('*', '*', '斜体文字');
+    else if (fmt === 'code') wrap('`', '`', '代码');
+    else if (fmt === 'ul') prefixLines('- ');
+    else if (fmt === 'ol') prefixLines('1. ');
+    else if (fmt === 'quote') prefixLines('> ');
+    else if (fmt === 'link') {
+      const url = prompt('链接地址', 'https://');
+      if (url) wrap('[', '](' + url + ')', '链接文字');
+    } else if (fmt === 'table') {
+      wrap('', '', '| 列1 | 列2 |\n| --- | --- |\n| 内容 | 内容 |');
+    } else if (fmt === 'hr') {
+      wrap('\n\n---\n\n', '', '');
+    }
+  }
+  document.querySelectorAll('[data-fmt]').forEach((btn) => {
+    btn.addEventListener('click', () => applyFormat(btn.dataset.fmt));
+  });
+  editor.addEventListener('input', markDirty);
+  editor.addEventListener('keydown', (event) => {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+      event.preventDefault();
+      save();
+    }
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'b') {
+      event.preventDefault();
+      applyFormat('bold');
+    }
+  });
+  window.addEventListener('beforeunload', (event) => {
+    if (!dirty) return;
+    event.preventDefault();
+    event.returnValue = '';
+  });
+
+  async function save() {
+    if (!editor.value.trim()) {
+      setStatus('报告内容不能为空', 'warn');
+      return;
+    }
+    const message = prompt(
+      '修改说明（将记录为“' + username + '”的版本；可留空）', ''
+    );
+    if (message === null) return;
+    saveBtn.disabled = true;
+    setStatus('保存中…');
+    try {
+      const data = await api('/api/reports/' + encodeURIComponent(teacher) + '/versions', {
+        method: 'POST', headers: headers(),
+        body: JSON.stringify({
+          content: editor.value,
+          message: message,
+          base_version: version,
+          kind: pendingKind
+        })
+      });
+      version = Number(data.version || version);
+      dirty = false;
+      pendingKind = 'edit';
+      localStorage.removeItem(draftKey);
+      $('version-label').textContent = '当前 v' + version;
+      setStatus('已保存为 v' + version + ' · ' + (data.created_at || ''), 'ok');
+    } catch (err) {
+      if (err.status === 409) {
+        setStatus('保存冲突：报告已被其他人更新，请刷新页面后重试', 'warn');
+        alert(err.message);
+      } else {
+        setStatus('保存失败：' + err.message, 'warn');
+      }
+    } finally {
+      saveBtn.disabled = false;
+    }
+  }
+  saveBtn.addEventListener('click', save);
+
+  const savedDraft = localStorage.getItem(draftKey);
+  if (savedDraft && savedDraft !== editor.value) {
+    if (confirm('发现未保存的本地草稿，是否恢复？')) {
+      editor.value = savedDraft;
+      dirty = true;
+      setStatus('已恢复本地草稿（尚未保存为版本）', 'warn');
+      schedulePreview();
+    }
+  }
+  updateCount();
+
+  const edMain = $('ed-main');
+  const toggleLeft = $('toggle-left');
+  const toggleRight = $('toggle-right');
+  function setSidebar(which, visible) {
+    edMain.classList.toggle('hide-' + which, !visible);
+    const button = which === 'left' ? toggleLeft : toggleRight;
+    button.setAttribute('aria-pressed', visible ? 'true' : 'false');
+    button.textContent = visible
+      ? (which === 'left' ? '资料栏' : 'AI 栏')
+      : (which === 'left' ? '展开资料' : '展开 AI');
+  }
+  toggleLeft.addEventListener('click', () => {
+    setSidebar('left', edMain.classList.contains('hide-left'));
+  });
+  toggleRight.addEventListener('click', () => {
+    setSidebar('right', edMain.classList.contains('hide-right'));
+  });
+  document.querySelectorAll('.sub-tab').forEach((tab) => {
+    tab.addEventListener('click', () => {
+      document.querySelectorAll('.sub-tab').forEach((item) => {
+        item.classList.toggle('active', item === tab);
+        item.setAttribute('aria-selected', item === tab ? 'true' : 'false');
+      });
+      const target = tab.dataset.subTab;
+      $('sub-submission').hidden = target !== 'submission';
+      $('sub-refs').hidden = target !== 'refs';
+    });
+  });
+
+  const thread = $('ai-thread');
+  const instructionInput = $('ai-instruction');
+  const aiStatus = $('ai-status');
+  const aiRun = $('ai-run');
+  const aiHistory = [];
+  let aiBusy = false;
+
+  function scrollThread() {
+    thread.scrollTop = thread.scrollHeight;
+  }
+  function appendMessage(role, text) {
+    const message = document.createElement('div');
+    message.className = 'ai-msg ' + role;
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    meta.textContent = role === 'user' ? '你' : 'AI';
+    const body = document.createElement('div');
+    body.textContent = text;
+    message.appendChild(meta);
+    message.appendChild(body);
+    thread.appendChild(message);
+    scrollThread();
+    return message;
+  }
+  function renderDiff(container, text) {
+    container.textContent = '';
+    const lines = String(text || '').split('\n');
+    if (!text) {
+      const empty = document.createElement('div');
+      empty.className = 'diff-line diff-context';
+      empty.textContent = '（没有差异）';
+      container.appendChild(empty);
+      return;
+    }
+    lines.forEach((line) => {
+      const row = document.createElement('div');
+      row.className = 'diff-line';
+      if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('@@')) {
+        row.classList.add('diff-meta');
+      } else if (line.startsWith('+')) {
+        row.classList.add('diff-add');
+      } else if (line.startsWith('-')) {
+        row.classList.add('diff-del');
+      } else {
+        row.classList.add('diff-context');
+      }
+      row.textContent = line || ' ';
+      container.appendChild(row);
+    });
+  }
+  function appendAiResult(data) {
+    const message = document.createElement('div');
+    message.className = 'ai-msg assistant';
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    meta.textContent = 'AI · 修改建议';
+    const body = document.createElement('div');
+    body.textContent = '已生成完整修改稿。请检查下面的差异；采用后还需要点击“保存新版本”。';
+    const diff = document.createElement('div');
+    diff.className = 'diff';
+    renderDiff(diff, data.diff);
+    const actions = document.createElement('div');
+    actions.className = 'actions';
+    const apply = document.createElement('button');
+    apply.type = 'button';
+    apply.className = 'btn small';
+    apply.textContent = '采用并替换编辑器内容';
+    apply.addEventListener('click', () => {
+      editor.value = data.content || editor.value;
+      pendingKind = 'ai';
+      markDirty();
+      setStatus('已采用 AI 建议，尚未保存为版本', 'warn');
+      refreshPreview();
+      apply.disabled = true;
+      apply.textContent = '已采用';
+    });
+    actions.appendChild(apply);
+    message.appendChild(meta);
+    message.appendChild(body);
+    message.appendChild(diff);
+    message.appendChild(actions);
+    thread.appendChild(message);
+    scrollThread();
+  }
+  async function sendAi() {
+    const instruction = (instructionInput.value || '').trim();
+    if (!instruction || aiBusy) return;
+    aiBusy = true;
+    aiRun.disabled = true;
+    aiStatus.textContent = 'AI 正在结合 Skill 材料修改…';
+    appendMessage('user', instruction);
+    aiHistory.push({ role: 'user', content: instruction });
+    instructionInput.value = '';
+    try {
+      const data = await api('/api/reports/' + encodeURIComponent(teacher) + '/ai-edit', {
+        method: 'POST', headers: headers(),
+        body: JSON.stringify({
+          content: editor.value,
+          instruction: instruction,
+          history: aiHistory.slice(-10)
+        })
+      });
+      appendAiResult(data);
+      aiHistory.push({
+        role: 'assistant',
+        content: '已生成修改建议，尚未自动保存。'
+      });
+      aiStatus.textContent = '已生成建议，请检查差异后决定是否采用。';
+    } catch (err) {
+      appendMessage('assistant', '生成失败：' + err.message);
+      aiStatus.textContent = '生成失败：' + err.message;
+    } finally {
+      aiBusy = false;
+      aiRun.disabled = false;
+    }
+  }
+  aiRun.addEventListener('click', sendAi);
+  instructionInput.addEventListener('keydown', (event) => {
+    if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+      event.preventDefault();
+      sendAi();
+    }
+  });
+  $('ai-clear').addEventListener('click', () => {
+    if (!confirm('清空当前 AI 对话？')) return;
+    thread.innerHTML = '';
+    aiHistory.length = 0;
+    aiStatus.textContent = '';
+    appendMessage('assistant', '对话已清空。请描述你希望如何修改当前报告。');
+  });
+})();
+</script>
+</body>
+</html>
+"""
+
+
+def _editor_left_sidebar_html(teacher: str, root: Path) -> str:
+    """编辑器左侧：教师提交内容与参考文章（只显示可信标题）。"""
+    try:
+        submission = load_submission(teacher, root)
+    except Exception:
+        submission = {}
+
+    def norm(value: Any) -> str:
+        return re.sub(r"\s+", "", str(value or ""))
+
+    from .report_writer import _strip_internal_notes
+
+    profile = _strip_internal_notes(str(submission.get("profile") or ""))
+    requirements = _strip_internal_notes(
+        str(submission.get("requirements_text") or "")
+    )
+    message = _strip_internal_notes(
+        str(submission.get("teacher_message") or "")
+    )
+    blocks: list[str] = []
+    if profile:
+        blocks.append(
+            '<section class="sub-block"><h3>个人简介 / 研究方向</h3>'
+            f"{_markdown_report_html(profile)}</section>"
+        )
+    if requirements and norm(requirements) not in norm(profile):
+        blocks.append(
+            '<section class="sub-block"><h3>提交要求 / 说明</h3>'
+            f"{_markdown_report_html(requirements)}</section>"
+        )
+    if message and norm(message) not in norm(profile) and norm(message) not in norm(requirements):
+        blocks.append(
+            '<section class="sub-block"><h3>导师寄语（原文）</h3>'
+            f"{_markdown_report_html(message)}</section>"
+        )
+    if not blocks:
+        blocks.append(
+            '<div class="sub-empty">该教师没有提交额外的自述或要求文本。</div>'
+        )
+
+    publications: list[dict[str, Any]] = []
+    seen_titles: set[str] = set()
+    for item in submission.get("publications") or []:
+        if not isinstance(item, dict):
+            continue
+        title = normalize_title_text(item.get("title"))
+        key = title.lower() or str(item.get("doi") or "").lower()
+        if not key or key in seen_titles:
+            continue
+        seen_titles.add(key)
+        publications.append(item)
+    if not publications:
+        for item in submission.get("supplemented_publications") or []:
+            if isinstance(item, dict):
+                publications.append(item)
+
+    ref_rows: list[str] = []
+    for item in publications[:40]:
+        raw_title = normalize_title_text(item.get("title"))
+        title_html = _esc(raw_title) if raw_title and not is_weak_title(raw_title) else (
+            '<span class="muted">标题待补充</span>'
+        )
+        doi = str(item.get("doi") or "").strip()
+        url = str(item.get("url") or "").strip()
+        if doi:
+            url = f"https://doi.org/{doi}"
+        if url.startswith(("http://", "https://")):
+            title_html = (
+                f'<a href="{_esc(url)}" target="_blank" rel="noopener noreferrer">'
+                f"{title_html}</a>"
+            )
+        year = str(item.get("publish_date") or "").strip()
+        venue = str(item.get("venue") or "").strip()
+        meta_bits = [bit for bit in (year, venue) if bit]
+        meta = " · ".join(meta_bits)
+        ref_rows.append(
+            "<li><div class=\"ref-title\">"
+            + title_html
+            + "</div>"
+            + (f'<div class="ref-meta">{_esc(meta)}</div>' if meta else "")
+            + "</li>"
+        )
+    refs_html = (
+        '<ol class="ref-list">' + "".join(ref_rows) + "</ol>"
+        if ref_rows
+        else '<div class="sub-empty">暂无可用的参考文章记录。</div>'
+    )
+    source = str(submission.get("source") or "").strip()
+    captured = str(submission.get("captured_at") or "").strip()
+    meta_line = " · ".join(
+        bit for bit in (source, captured[:16].replace("T", " ")) if bit
+    )
+    return f"""
+<aside class="ed-submission" id="ed-submission" aria-label="教师提交与参考文章">
+  <div class="sub-head">
+    <div class="sub-tabs" role="tablist">
+      <button type="button" class="sub-tab active" data-sub-tab="submission" role="tab" aria-selected="true">教师提交</button>
+      <button type="button" class="sub-tab" data-sub-tab="refs" role="tab" aria-selected="false">参考文章（{len(publications)}）</button>
+    </div>
+  </div>
+  <div class="sub-body" id="sub-submission" role="tabpanel">
+    {f'<p class="sub-meta">{_esc(meta_line)}</p>' if meta_line else ''}
+    {''.join(blocks)}
+    <p class="sub-note">以下内容来自教师提交材料，仅作编辑参考。</p>
+  </div>
+  <div class="sub-body" id="sub-refs" role="tabpanel" hidden>
+    <p class="sub-note">标题优先使用修复后的元数据；无法确认的占位标题会标记为“标题待补充”。</p>
+    {refs_html}
+  </div>
+</aside>
+"""
+
+
+def _editor_page(
+    teacher: str,
+    content: str,
+    *,
+    username: str,
+    version: int,
+    csrf: str,
+    nonce: str,
+    auth_mode: str,
+    sidebar_html: str = "",
+) -> str:
+    teacher_url = quote(teacher)
+    html_text = _EDITOR_HTML
+    replacements = {
+        "__CSS__": _EDITOR_CSS,
+        "__SUBMISSION_SIDEBAR__": sidebar_html,
+        "__CSRF__": html.escape(csrf, quote=True),
+        "__NONCE__": html.escape(nonce, quote=True),
+        "__AUTH_MODE__": html.escape(auth_mode, quote=True),
+        "__TEACHER_TEXT__": html.escape(teacher),
+        "__TEACHER_ATTR__": html.escape(teacher, quote=True),
+        "__TEACHER_URL__": teacher_url,
+        "__USERNAME__": html.escape(username),
+        "__USERNAME_JS__": json.dumps(username, ensure_ascii=False),
+        "__VERSION__": str(int(version)),
+        "__REPORT_ESCAPED__": html.escape(content),
+        "__PREVIEW_HTML__": _markdown_report_html(content),
+        "__REVIEW_URL__": f"/review/{teacher_url}",
+        "__VERSIONS_URL__": f"/report/{teacher_url}/versions",
+        "__SKILL_URL__": f"/api/teachers/{teacher_url}/skill",
+    }
+    for placeholder, value in replacements.items():
+        html_text = html_text.replace(placeholder, value)
+    return html_text
+
+
+def _versions_content_html(
+    teacher: str, versions: list[dict[str, Any]], latest_version: int
+) -> str:
+    teacher_url = quote(teacher)
+    rows = []
+    for item in versions:
+        version = int(item.get("version") or 0)
+        kind = str(item.get("kind") or "edit")
+        kind_label = {
+            "initial": "初始",
+            "edit": "编辑",
+            "ai": "AI 协同",
+            "restore": "恢复",
+            "suggestion": "建议",
+        }.get(kind, kind)
+        rows.append(
+            "<tr>"
+            f"<td><b>v{version}</b></td>"
+            f"<td>{html.escape(str(item.get('created_at') or ''))}</td>"
+            f"<td>{html.escape(str(item.get('author') or ''))}</td>"
+            f"<td>{html.escape(kind_label)}</td>"
+            f"<td>{html.escape(str(item.get('message') or '—'))}</td>"
+            f"<td>{int(item.get('chars') or 0)}</td>"
+            '<td><div class="actions">'
+            f'<button class="btn ghost small view-version" data-version="{version}" type="button">查看</button>'
+            f'<button class="btn ghost small diff-version" data-version="{version}" type="button">与当前对比</button>'
+            f'<button class="btn ghost small restore-version" data-version="{version}" type="button">恢复为新版本</button>'
+            "</div></td></tr>"
+        )
+    if not rows:
+        rows.append('<tr><td colspan="7" class="empty">暂无版本</td></tr>')
+    return f"""
+<section class="card">
+  <div class="home-head" style="margin-bottom:8px">
+    <div><h2>版本历史</h2><p>所有保存均为追加式版本；恢复旧版本会生成新版本，不删除历史。</p></div>
+    <a class="btn" href="/report/{teacher_url}/edit">返回编辑器</a>
+  </div>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>版本</th><th>时间</th><th>作者</th><th>类型</th><th>说明</th><th>字符</th><th>操作</th></tr></thead>
+      <tbody>{''.join(rows)}</tbody>
+    </table>
+  </div>
+  <p class="muted" style="margin-top:10px">当前版本：v{int(latest_version)}。作者由登录账号强制署名。</p>
+</section>
+<section class="card" id="version-panel" hidden style="margin-top:16px">
+  <div class="home-head" style="margin-bottom:8px">
+    <h2 id="version-panel-title">版本内容</h2>
+    <button class="btn ghost small" type="button" id="version-close">关闭</button>
+  </div>
+  <div id="version-diff" class="diff" style="display:none"></div>
+  <div id="version-content" class="report-body" style="display:none"></div>
+</section>
+<script nonce="__NONCE__">
+(function () {{
+  const teacher = {json.dumps(teacher, ensure_ascii=False)};
+  const latest = {int(latest_version)};
+  const csrf = (document.querySelector('meta[name="csrf-token"]') || {{}}).content || '';
+  const panel = document.getElementById('version-panel');
+  const title = document.getElementById('version-panel-title');
+  const diffEl = document.getElementById('version-diff');
+  const contentEl = document.getElementById('version-content');
+  function headers() {{ return csrf ? {{ 'X-CSRF-Token': csrf }} : {{}}; }}
+  async function api(path, options) {{
+    const res = await fetch(path, options || {{}});
+    let data = {{}};
+    try {{ data = await res.json(); }} catch (err) {{}}
+    if (!res.ok) throw new Error((data && data.detail) || ('HTTP ' + res.status));
+    return data;
+  }}
+  function renderDiff(container, text) {{
+    container.textContent = '';
+    const lines = String(text || '').split('\\n');
+    if (!text) {{
+      const empty = document.createElement('div');
+      empty.className = 'diff-line diff-context';
+      empty.textContent = '（没有差异）';
+      container.appendChild(empty);
+      return;
+    }}
+    lines.forEach((line) => {{
+      const row = document.createElement('div');
+      row.className = 'diff-line';
+      if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('@@')) {{
+        row.classList.add('diff-meta');
+      }} else if (line.startsWith('+')) {{
+        row.classList.add('diff-add');
+      }} else if (line.startsWith('-')) {{
+        row.classList.add('diff-del');
+      }} else {{
+        row.classList.add('diff-context');
+      }}
+      row.textContent = line || ' ';
+      container.appendChild(row);
+    }});
+  }}
+  document.querySelectorAll('.view-version').forEach((btn) => {{
+    btn.addEventListener('click', async () => {{
+      try {{
+        const data = await api('/api/reports/' + encodeURIComponent(teacher) +
+          '/versions/' + btn.dataset.version);
+        title.textContent = 'v' + btn.dataset.version + ' 内容';
+        diffEl.style.display = 'none';
+        contentEl.style.display = 'block';
+        contentEl.innerHTML = data.html || '';
+        panel.hidden = false;
+        panel.scrollIntoView({{ behavior: 'smooth', block: 'start' }});
+      }} catch (err) {{ alert('读取失败：' + err.message); }}
+    }});
+  }});
+  document.querySelectorAll('.diff-version').forEach((btn) => {{
+    btn.addEventListener('click', async () => {{
+      const v = Number(btn.dataset.version);
+      try {{
+        const data = await api('/api/reports/' + encodeURIComponent(teacher) +
+          '/versions/diff?from_version=' + v + '&to_version=' + latest,
+          {{ headers: headers() }});
+        title.textContent = 'v' + v + ' → v' + latest + ' 差异';
+        contentEl.style.display = 'none';
+        diffEl.style.display = 'block';
+        renderDiff(diffEl, data.diff);
+        panel.hidden = false;
+        panel.scrollIntoView({{ behavior: 'smooth', block: 'start' }});
+      }} catch (err) {{ alert('对比失败：' + err.message); }}
+    }});
+  }});
+  document.querySelectorAll('.restore-version').forEach((btn) => {{
+    btn.addEventListener('click', async () => {{
+      const v = Number(btn.dataset.version);
+      const message = prompt('恢复 v' + v + ' 将生成一个新版本。填写说明（可留空）', '');
+      if (message === null) return;
+      try {{
+        await api('/api/reports/' + encodeURIComponent(teacher) +
+          '/versions/' + v + '/restore', {{
+          method: 'POST', headers: Object.assign(
+            {{ 'Content-Type': 'application/json' }}, headers()
+          ), body: JSON.stringify({{ message: message }})
+        }});
+        location.reload();
+      }} catch (err) {{ alert('恢复失败：' + err.message); }}
+    }});
+  }});
+  document.getElementById('version-close').addEventListener('click', () => {{
+    panel.hidden = true;
+  }});
+}})();
+</script>
+"""
+
+
+def _users_content_html(users: list[dict[str, Any]]) -> str:
+    rows = []
+    for user in users:
+        if user.get("review_only"):
+            role = "只读审核员"
+        elif user.get("can_edit"):
+            role = "审核编辑"
+        else:
+            role = {"admin": "管理员", "user": "用户"}.get(
+                user.get("role") or "", user.get("role") or ""
+            )
+        status = "禁用" if user.get("disabled") else "正常"
+        actions = []
+        if user.get("disabled"):
+            actions.append(
+                f'<button class="btn ghost small user-enable" data-username="{html.escape(user["username"], quote=True)}" type="button">启用</button>'
+            )
+        else:
+            actions.append(
+                f'<button class="btn ghost small user-disable" data-username="{html.escape(user["username"], quote=True)}" type="button">禁用</button>'
+            )
+        actions.append(
+            f'<button class="btn ghost small user-reset" data-username="{html.escape(user["username"], quote=True)}" type="button">重置密码</button>'
+        )
+        actions.append(
+            f'<button class="btn danger small user-delete" data-username="{html.escape(user["username"], quote=True)}" type="button">删除</button>'
+        )
+        editable = (
+            "是（管理员）"
+            if user.get("role") == "admin"
+            else ("是" if user.get("can_edit") else "否")
+        )
+        rows.append(
+            "<tr>"
+            f"<td class=\"teacher\">{html.escape(user.get('username') or '')}</td>"
+            f"<td>{html.escape(role)}</td>"
+            f"<td>{editable}</td>"
+            f"<td>{html.escape(status)}</td>"
+            f"<td class=\"muted\">{html.escape(str(user.get('created_at') or ''))}</td>"
+            f"<td><div class=\"actions\">{''.join(actions)}</div></td>"
+            "</tr>"
+        )
+    return f"""
+<div class="upload-grid" style="align-items:start">
+  <section class="card">
+    <h2>新建审核用户</h2>
+    <div class="sub">审核编辑可以登录、直接修改报告、使用 AI 协同编辑、查看和恢复版本，并下载 Skill。管理员拥有全部权限。</div>
+    <form id="user-form">
+      <div class="field"><label for="new-username">用户名</label><input id="new-username" type="text" maxlength="64" placeholder="例如：reviewer2" required></div>
+      <div class="field"><label for="new-password">初始密码</label><input id="new-password" type="password" maxlength="1024" placeholder="至少 12 个字符" required></div>
+      <div class="field"><label for="new-role">角色</label>
+        <select id="new-role">
+          <option value="editor" selected>审核编辑（可修改报告）</option>
+          <option value="admin">管理员</option>
+        </select>
+      </div>
+      <div class="form-actions"><button class="btn" type="submit">创建用户</button><span class="muted" id="user-hint"></span></div>
+    </form>
+  </section>
+  <section class="card">
+    <h2>账号说明</h2>
+    <div class="sub">系统不开放自助注册。每个审核编辑使用自己的账号登录，所有保存版本都会强制记录其用户名。</div>
+    <div class="info-stack">
+      <div class="info-item"><span class="info-index">01</span><div><h3>独立登录</h3><p>每个审核用户有自己的密码；管理员可随时禁用、重置密码或删除账号。</p></div></div>
+      <div class="info-item"><span class="info-index">02</span><div><h3>强制署名</h3><p>保存报告时作者取自当前会话，客户端无法伪造。</p></div></div>
+      <div class="info-item"><span class="info-index">03</span><div><h3>只读审核</h3><p>共享审核密码账号仍为阅读模式，只能查看与提交审核意见。</p></div></div>
+    </div>
+  </section>
+</div>
+
+<div class="section-head"><h2>现有账号</h2><span class="hint" id="users-hint">共 {len(users)} 个</span></div>
+<div class="table-wrap">
+  <table>
+    <thead><tr><th>用户名</th><th>角色</th><th>可编辑</th><th>状态</th><th>创建时间</th><th>操作</th></tr></thead>
+    <tbody id="users-body">{''.join(rows) if rows else '<tr><td colspan="6" class="empty">暂无账号</td></tr>'}</tbody>
+  </table>
+</div>
+<script nonce="__NONCE__">
+(function () {{
+  const csrf = (document.querySelector('meta[name="csrf-token"]') || {{}}).content || '';
+  function headers() {{ return Object.assign(
+    {{ 'Content-Type': 'application/json' }}, csrf ? {{ 'X-CSRF-Token': csrf }} : {{}}
+  ); }}
+  async function api(path, options) {{
+    const res = await fetch(path, options || {{}});
+    let data = {{}};
+    try {{ data = await res.json(); }} catch (err) {{}}
+    if (!res.ok) throw new Error((data && data.detail) || ('HTTP ' + res.status));
+    return data;
+  }}
+  const form = document.getElementById('user-form');
+  form.addEventListener('submit', async (event) => {{
+    event.preventDefault();
+    const username = document.getElementById('new-username').value.trim();
+    const password = document.getElementById('new-password').value;
+    const role = document.getElementById('new-role').value;
+    document.getElementById('user-hint').textContent = '创建中…';
+    try {{
+      await api('/api/admin/users', {{
+        method: 'POST', headers: headers(),
+        body: JSON.stringify({{ username: username, password: password, role: role }})
+      }});
+      location.reload();
+    }} catch (err) {{
+      document.getElementById('user-hint').textContent = '失败：' + err.message;
+    }}
+  }});
+  async function post(path, body) {{
+    return api(path, {{ method: 'POST', headers: headers(), body: JSON.stringify(body || {{}}) }});
+  }}
+  document.querySelectorAll('.user-disable, .user-enable').forEach((btn) => {{
+    btn.addEventListener('click', async () => {{
+      const username = btn.dataset.username;
+      const disabled = btn.classList.contains('user-disable');
+      if (!confirm((disabled ? '禁用 ' : '启用 ') + username + '？')) return;
+      try {{
+        await post('/api/admin/users/' + encodeURIComponent(username) + '/disabled', {{ disabled: disabled }});
+        location.reload();
+      }} catch (err) {{ alert('操作失败：' + err.message); }}
+    }});
+  }});
+  document.querySelectorAll('.user-reset').forEach((btn) => {{
+    btn.addEventListener('click', async () => {{
+      const username = btn.dataset.username;
+      const password = prompt('为 ' + username + ' 设置新密码（至少 12 个字符）', '');
+      if (!password) return;
+      try {{
+        await post('/api/admin/users/' + encodeURIComponent(username) + '/password', {{ password: password }});
+        alert('密码已更新，并撤销该账号全部会话。');
+      }} catch (err) {{ alert('重置失败：' + err.message); }}
+    }});
+  }});
+  document.querySelectorAll('.user-delete').forEach((btn) => {{
+    btn.addEventListener('click', async () => {{
+      const username = btn.dataset.username;
+      const typed = prompt('删除账号 ' + username + ' 不可恢复。输入用户名确认：');
+      if (typed !== username) return;
+      try {{
+        await api('/api/admin/users/' + encodeURIComponent(username), {{
+          method: 'DELETE', headers: headers()
+        }});
+        location.reload();
+      }} catch (err) {{ alert('删除失败：' + err.message); }}
+    }});
+  }});
+}})();
+</script>
+"""
+
+
+def _ensure_versions_current(
+    settings: Settings, teacher: str
+) -> tuple[str, dict[str, Any]]:
+    """读取当前报告并确保版本库追上文件内容。"""
+    target = _artifact_path(
+        settings.workspace, teacher, f"{teacher}{REPORT_SUFFIX}"
+    )
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="报告尚未生成")
+    content = target.read_text(encoding="utf-8", errors="replace")
+    latest = settings.versions.latest(teacher)
+    if latest is None:
+        latest = settings.versions.ensure_initialized(
+            teacher, content, author="system"
+        )
+    elif str(latest.get("content") or "") != content:
+        latest = settings.versions.save(
+            teacher,
+            content,
+            author="system",
+            message="报告文件已更新",
+            kind="edit",
+            parent_version=int(latest.get("version") or 0),
+        )
+    return content, latest
+
+
+def _report_page(teacher: str, text: str) -> str:
+    body = _markdown_report_html(text)
     teacher_url = quote(teacher)
     return f"""<!doctype html>
 <html lang="zh-CN">
@@ -2664,6 +3846,7 @@ def _report_page(teacher: str, text: str) -> str:
   <a href="/home/{teacher_url}">个人主页（非官方）</a>
   <a href="/dashboard/{teacher_url}">数据看板</a>
   <a href="/report/{teacher_url}/download">下载 Markdown</a>
+  <a href="https://github.com/Srusru6/Check-Mentor-finnal" target="_blank" rel="noopener">GitHub</a>
   <h1>导师学术画像报告</h1>
   <p class="report-teacher">{html.escape(teacher_display_name(teacher, "Chinese"))}</p>
 </header>
@@ -2681,12 +3864,13 @@ _REVIEW_CSS = """
 body{margin:0;background:var(--bg);color:var(--ink);line-height:1.65;
 font-family:"Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans SC",sans-serif}
 a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
-header.top{background:radial-gradient(1000px 340px at 12% -20%,#3056d3 0,transparent 60%),
-linear-gradient(135deg,#0f172a 0,#172554 100%);color:#fff;padding:24px clamp(18px,5vw,56px) 28px}
+header.top{background:#fff;border-bottom:1px solid var(--line);color:var(--ink);
+padding:28px clamp(18px,5vw,56px) 26px}
 header.top .nav{display:flex;gap:16px;flex-wrap:wrap;align-items:center;font-size:13px}
-header.top .nav a{color:#c8d6ff}
-header.top h1{margin:12px 0 4px;font-size:clamp(24px,3.4vw,36px)}
-header.top p{margin:0;color:#c8d6ff;font-size:13.5px}
+header.top .nav a{color:var(--muted)}
+header.top .nav a:hover{color:var(--accent)}
+header.top h1{margin:12px 0 4px;font-size:clamp(24px,3.4vw,36px);font-family:Georgia,"Noto Serif SC",serif}
+header.top p{margin:0;color:var(--muted);font-size:13.5px}
 main{max-width:1600px;margin:0 auto;padding:24px clamp(14px,3vw,34px) 54px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
 box-shadow:var(--shadow)}
@@ -2725,6 +3909,9 @@ select{border:1px solid var(--line);border-radius:9px;padding:8px 10px;font:inhe
 .alert.info{background:#f2f6ff;border-color:#dbe5ff;color:#29418f}
 .alert p{margin:2px 0 0;color:inherit;opacity:.9}
 .review-grid{display:grid;grid-template-columns:.92fr 1.08fr;gap:16px;align-items:start}
+.review-collapse-bar{display:flex;gap:8px;justify-content:flex-end;margin:0 0 10px;flex-wrap:wrap}
+.review-grid.hide-left,.review-grid.hide-right{grid-template-columns:minmax(0,1fr)}
+.review-grid.hide-left .pane.left,.review-grid.hide-right .pane.right{display:none}
 .pane{padding:0;overflow:hidden;display:flex;flex-direction:column;max-height:calc(100vh - 130px)}
 .pane-head{display:flex;justify-content:space-between;align-items:center;gap:10px;
 padding:15px 18px;border-bottom:1px solid var(--line);background:#fbfcff;position:sticky;top:0;z-index:2}
@@ -2734,6 +3921,16 @@ padding:15px 18px;border-bottom:1px solid var(--line);background:#fbfcff;positio
 .block{border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin-top:12px;background:#fff}
 .block>summary{cursor:pointer;font-weight:800;font-size:13.5px;color:var(--ink)}
 .block .prose{margin-top:8px;font-size:13px;white-space:pre-wrap;word-break:break-word}
+.teacher-voice{border:1px solid rgba(48,86,211,.18);border-left:4px solid var(--accent);
+border-radius:0 12px 12px 0;background:#f5f8ff;padding:14px 16px;margin-top:12px}
+.teacher-voice .label{font-size:11px;letter-spacing:.1em;text-transform:uppercase;
+color:var(--accent);font-weight:800;margin-bottom:7px}
+.teacher-voice .prose{font-size:13.5px;line-height:1.85;color:#2b3852;white-space:pre-wrap;
+word-break:break-word}
+.teacher-voice.message{background:#f3fbf8;border-left-color:var(--green);
+border-color:rgba(14,159,138,.18)}
+.teacher-voice.message .label{color:#0b7f6f}
+.submission-hint{font-size:11.5px;color:var(--muted);line-height:1.6;margin:0 0 10px}
 .req{padding:10px 0 8px;border-bottom:1px dashed var(--line)}
 .req:last-child{border-bottom:0}
 .req-head{display:flex;gap:10px;align-items:flex-start}
@@ -2820,80 +4017,6 @@ color:#8a5a12;font-size:12.5px;margin-top:10px}
   .review-grid{grid-template-columns:1fr}
   .pane{max-height:none}
 }
-/* Editorial dark workspace theme — original implementation. */
-html{scrollbar-color:rgba(243,239,230,.3) #050505}
-::selection{background:#f3efe6;color:#050505}
-:root{--ink:#f3efe6;--muted:#98938a;--line:rgba(243,239,230,.15);--bg:#050505;
-  --card:#0b0b0c;--accent:#f3efe6;--green:#9fc4b5;--warm:#c9a46b;--danger:#d98585;
-  --radius:18px;--shadow:0 30px 70px rgba(0,0,0,.35);
-  --serif:"Iowan Old Style","Palatino Linotype","Noto Serif SC","Songti SC","STSong",serif;
-  --sans:"Inter","Helvetica Neue","PingFang SC","Microsoft YaHei","Noto Sans SC",sans-serif}
-body{background:var(--bg);color:var(--ink);font-family:var(--sans);font-size:14px}
-body::before{content:"";position:fixed;inset:0;pointer-events:none;z-index:-1;
-  background:radial-gradient(820px 520px at 10% 0%,rgba(255,255,255,.055),transparent 68%),
-  radial-gradient(620px 440px at 92% 20%,rgba(201,164,107,.05),transparent 66%)}
-a{color:var(--ink)}
-header.top{background:none;border-bottom:1px solid var(--line);color:var(--ink);
-  padding:34px clamp(18px,5vw,56px) 30px}
-header.top .nav a{color:var(--muted);font-size:10px;letter-spacing:.14em;text-transform:uppercase}
-header.top .nav a:hover{color:var(--ink);text-decoration:none}
-header.top h1{font-family:var(--serif);font-weight:400;font-size:clamp(32px,4.6vw,58px);
-  letter-spacing:-.03em;line-height:1}
-header.top p{color:var(--muted);font-size:12px}
-main{max-width:1600px}
-.card,.kpi,.block,.pub,.pane,.table-wrap{background:rgba(255,255,255,.025)!important;
-  border:1px solid var(--line)!important;box-shadow:0 24px 60px rgba(0,0,0,.28)!important;
-  backdrop-filter:blur(8px)}
-.kpi .value{font-family:var(--serif);font-weight:400;color:var(--ink)}
-.kpi .label,.meta-line,.pub-meta,.terms,.status,.caveat{color:var(--muted)}
-.action h2,.pane-head h2,.block>summary,.pub-head h3{font-family:var(--serif);font-weight:400;color:var(--ink)}
-.pane-head{background:rgba(255,255,255,.03)!important;border-bottom-color:var(--line)!important}
-.pane-body{background:transparent}
-.block>summary{color:var(--ink)}
-.block .prose,.req-text,.note,.report-body{color:#d7d3ca}
-.note{background:rgba(255,255,255,.04)!important;color:#d7d3ca!important}
-.req{border-bottom-color:var(--line)}
-.track{background:rgba(255,255,255,.07)}
-.block,.pub{border-color:var(--line)!important}
-.pub.miss{background:rgba(217,133,133,.06)!important;border-color:rgba(217,133,133,.24)!important}
-.pub.supplement{background:rgba(201,164,107,.06)!important;border-color:rgba(201,164,107,.24)!important}
-.supplement-block{border-color:rgba(201,164,107,.24)!important}
-.supplement-note{background:rgba(201,164,107,.08)!important;color:#d8b77e!important}
-.extra,.change,.upload-group,.raw-report-text,
-.comment-form input[type=text],.comment-form textarea{
-  background:rgba(255,255,255,.025)!important;border-color:var(--line)!important;color:var(--ink)!important}
-.comment-form input::placeholder,.comment-form textarea::placeholder{color:var(--muted)}
-.comment-form input:focus,.comment-form textarea:focus,.raw-report-text:focus{
-  outline:1px solid var(--ink);border-color:var(--ink)}
-.change-block.old{background:rgba(217,133,133,.08)!important;border-color:rgba(217,133,133,.24)!important;color:#e3c3c3}
-.change-block.new{background:rgba(159,196,181,.08)!important;border-color:rgba(159,196,181,.24)!important;color:#c4ddd2}
-.report-body blockquote{background:rgba(201,164,107,.06);border-left-color:var(--warm);color:#d7d3ca}
-.report-body code{background:rgba(255,255,255,.06);color:var(--ink)}
-.report-body pre{background:rgba(255,255,255,.045);border:1px solid var(--line);color:#d7d3ca}
-.report-body th{background:rgba(255,255,255,.04)}
-.check input{accent-color:var(--ink)}
-.btn{background:rgba(243,239,230,.08);color:var(--ink);border:1px solid var(--line);
-  border-radius:999px;font-weight:600;letter-spacing:.04em}
-.btn:hover{background:rgba(243,239,230,.16);border-color:rgba(243,239,230,.34);filter:none}
-.btn.ghost{background:transparent;color:var(--ink);border:1px solid var(--line)}
-.btn.ghost:hover{background:rgba(255,255,255,.06);border-color:rgba(243,239,230,.34)}
-.badge.ok{background:rgba(159,196,181,.12);color:#b9d6cb}
-.badge.miss{background:rgba(217,133,133,.12);color:#e3a3a3}
-.badge.info{background:rgba(243,239,230,.08);color:var(--ink)}
-.badge.warm{background:rgba(201,164,107,.12);color:#d8b77e}
-select{background:rgba(255,255,255,.03);border:1px solid var(--line);color:var(--ink)}
-select option{background:#0b0b0c}
-.alert.warn{background:rgba(201,164,107,.08);border-color:rgba(201,164,107,.22);color:#d8b77e}
-.alert.info{background:rgba(243,239,230,.05);border-color:var(--line);color:#d7d3ca}
-.track .fill{background:var(--green)}
-.fill.low{background:var(--danger)}.fill.mid{background:var(--warm)}
-.upload-group summary{color:var(--ink)}
-.notice-inline{background:rgba(201,164,107,.08);color:#d8b77e;border:1px solid rgba(201,164,107,.22)}
-.file-list,.caveat{color:var(--muted)}
-table{font-size:12px}
-th{color:var(--muted);font-size:9.5px;letter-spacing:.16em;text-transform:uppercase}
-td{border-bottom-color:rgba(243,239,230,.08)}
-
 """
 
 _REVIEW_HTML = """<!doctype html>
@@ -2909,29 +4032,18 @@ _REVIEW_HTML = """<!doctype html>
 <header class="top">
   <div class="nav">
     <a href="/">← 返回首页</a>
+    <a href="/review">审核列表</a>
     <a href="__HOMEPAGE_URL__">个人主页（非官方）</a>
     <a href="__DASHBOARD_URL__">数据看板</a>
     <a href="__REPORT_URL__">查看官方报告</a>
     <a href="__DOWNLOAD_URL__">下载 Markdown</a>
+    __EDIT_LINKS__
+    <a href="https://github.com/Srusru6/Check-Mentor-finnal" target="_blank" rel="noopener">GitHub</a>
   </div>
-  <h1>提交内容 × 生成报告</h1>
+  <h1>提交内容 × 生成报告 <span class="badge info">阅读模式</span></h1>
   <p>__REVIEW_HINT__</p>
 </header>
 <main>
-  <section class="action card">
-    <div>
-      <h2>一键重新生成报告</h2>
-      <p>复用 data/__TEACHER_TEXT__ 中已入库的论文与教师要求重新运行分析，无需重新上传；原始提交快照不会被修改。</p>
-    </div>
-    <div class="controls">
-      <label>语言
-        <select id="language"><option value="Chinese" selected>中文</option><option value="English">English</option></select>
-      </label>
-      <label class="check"><input id="test-mode" type="checkbox"> 快速模式</label>
-      <button class="btn" type="button" id="regen-btn" __REGEN_DISABLED__>一键生成报告</button>
-      <span class="status" id="regen-status">__REGEN_HINT__</span>
-    </div>
-  </section>
   __CONTENT__
 </main>
 <script nonce="__NONCE__">
@@ -2977,7 +4089,7 @@ _REVIEW_HTML = """<!doctype html>
     return '请求失败（HTTP ' + res.status + '）';
   }
 
-  btn.addEventListener('click', async () => {
+  if (btn) btn.addEventListener('click', async () => {
     if (btn.disabled) return;
     btn.disabled = true;
     setStatus('提交任务…');
@@ -3179,6 +4291,39 @@ _REVIEW_HTML = """<!doctype html>
         btn.disabled = false;
       }
     });
+  }
+
+  const reviewGrid = document.querySelector('.review-grid');
+  if (reviewGrid) {
+    const collapseButtons = Array.from(
+      document.querySelectorAll('[data-collapse]')
+    );
+    function syncCollapse() {
+      const hideLeft = reviewGrid.classList.contains('hide-left');
+      const hideRight = reviewGrid.classList.contains('hide-right');
+      collapseButtons.forEach((button) => {
+        const side = button.getAttribute('data-collapse');
+        if (side === 'left') {
+          button.textContent = hideLeft ? '展开左侧' : '收起左侧';
+        } else if (side === 'right') {
+          button.textContent = hideRight ? '展开右侧' : '收起右侧';
+        }
+      });
+    }
+    collapseButtons.forEach((button) => {
+      button.addEventListener('click', () => {
+        const side = button.getAttribute('data-collapse');
+        if (side === 'all') {
+          reviewGrid.classList.remove('hide-left', 'hide-right');
+        } else if (side === 'left') {
+          reviewGrid.classList.toggle('hide-left');
+        } else if (side === 'right') {
+          reviewGrid.classList.toggle('hide-right');
+        }
+        syncCollapse();
+      });
+    });
+    syncCollapse();
   }
 })();
 </script>
@@ -3437,24 +4582,35 @@ def _review_content(data: dict[str, Any]) -> str:
         ) if part
     )
     profile_text = str(submission.get("profile") or "").strip()
-    # summary.md 兜底时自述与教师要求可能是同一段文字，避免重复展示
-    if profile_text == str(submission.get("requirements") or "").strip():
-        profile_text = ""
     profile_html = ""
     if profile_text:
         profile_html = (
-            '<details class="block" open><summary>课题组 / 个人自述</summary>'
-            f'<div class="prose">{_nl2br(profile_text)}</div></details>'
+            '<div class="teacher-voice"><div class="label">教师自述 / 研究方向</div>'
+            f'<div class="prose">{_nl2br(profile_text)}</div></div>'
+        )
+    teacher_message = str(submission.get("teacher_message") or "").strip()
+    message_html = ""
+    if teacher_message and teacher_message not in profile_text:
+        message_html = (
+            '<div class="teacher-voice message"><div class="label">导师寄语</div>'
+            f'<div class="prose">{_nl2br(teacher_message)}</div></div>'
         )
     requirements = checks.get("requirements") or []
-    requirements_html = (
-        '<div class="block"><details open><summary>教师要求与方向（'
-        f"{len(requirements)} 条）</summary>"
-        + "".join(_review_requirement(item) for item in requirements)
-        + "</details></div>"
-        if requirements
-        else '<div class="block"><b>教师要求</b><div class="prose">未提交教师要求。</div></div>'
-    )
+    details_open = " open" if not (profile_text or teacher_message) else ""
+    if requirements:
+        requirements_html = (
+            f'<details class="block"{details_open}><summary>教师要求覆盖明细（'
+            f"{len(requirements)} 条）</summary>"
+            + "".join(_review_requirement(item) for item in requirements)
+            + "</details>"
+        )
+    elif profile_text or teacher_message:
+        requirements_html = ""
+    else:
+        requirements_html = (
+            '<div class="block"><b>教师要求</b>'
+            '<div class="prose">未提交教师要求。</div></div>'
+        )
     publications = checks.get("publications") or []
     publications_html = (
         f'<div class="block"><b>提交论文（{len(publications)} 篇）</b>'
@@ -3516,14 +4672,22 @@ def _review_content(data: dict[str, Any]) -> str:
     return (
         f'<section class="kpis">{kpi_html}</section>'
         f'<section class="alerts">{"".join(alerts)}</section>'
+        '<div class="review-collapse-bar">'
+        '<button class="btn ghost small" type="button" data-collapse="left">收起左侧</button>'
+        '<button class="btn ghost small" type="button" data-collapse="right">收起右侧</button>'
+        '<button class="btn ghost small" type="button" data-collapse="all">显示全部</button>'
+        "</div>"
         '<div class="review-grid">'
-        '<section class="card pane"><div class="pane-head">'
+        '<section class="card pane left"><div class="pane-head">'
         f'<h2>教师提交内容</h2>{origin_badge}</div>'
         f'<div class="pane-body"><div class="meta-line">{_esc(submission_meta)}</div>'
-        f'{profile_html}{requirements_html}{publications_html}{supplements_html}{files_html}{snapshot_notes}'
+        '<p class="submission-hint">以下文字直接来自教师提交包；'
+        "已自动去除提交模板、使用说明与论文清单。</p>"
+        f"{profile_html}{message_html}{requirements_html}"
+        f"{publications_html}{supplements_html}{files_html}{snapshot_notes}"
         '<p class="caveat">覆盖比例按 DOI、标题与关键词自动估计，仅用于人工复核提示。</p>'
         "</div></section>"
-        '<section class="card pane"><div class="pane-head"><h2>生成报告</h2>'
+        '<section class="card pane right"><div class="pane-head"><h2>生成报告</h2>'
         f'<a class="btn ghost small" href="{html.escape(str(report.get("view_url") or "#"), quote=True)}">'
         '在新页面打开</a></div>'
         f'<div class="pane-body" style="padding:0">{report_html}</div>{extras_html}</section>'
@@ -3836,6 +5000,8 @@ def _review_page(
     nonce: str = "",
     is_reviewer: bool = False,
     is_admin: bool = False,
+    can_edit: bool = False,
+    username: str = "",
     comments: list[dict[str, Any]] | None = None,
     changes: list[dict[str, Any]] | None = None,
     files_data: dict[str, Any] | None = None,
@@ -3843,15 +5009,28 @@ def _review_page(
 ) -> str:
     teacher = str(data.get("teacher") or "")
     teacher_url = quote(teacher)
-    can_regenerate = bool(data.get("can_regenerate")) and not is_reviewer
     title = f"{teacher} · 提交与报告对比"
-    review_hint = (
-        "请核对教师提交内容与报告覆盖情况，提交审核意见与修改建议；"
-        "修改建议需管理员审核通过后才会写入报告。"
-        if is_reviewer
-        else "逐条核对教师提交的要求、论文与说明是否进入报告；"
-        "可直接使用已入库数据一键重新生成，并在页面底部审核修改建议。"
-    )
+    if is_reviewer:
+        review_hint = (
+            "当前为阅读模式：只能查看现有结果并提交审核意见。"
+            "如需修改报告，请联系审核编辑。"
+        )
+    else:
+        review_hint = (
+            "当前为阅读模式：逐条核对教师提交的要求、论文与说明是否进入报告。"
+            + (
+                "你可以点击“编辑报告”直接修改，所有保存都会记录版本与署名。"
+                if can_edit
+                else "可以提交审核意见。"
+            )
+        )
+    edit_links = ""
+    if can_edit:
+        edit_links = (
+            f'<a href="/report/{teacher_url}/edit">编辑报告</a>'
+            f'<a href="/report/{teacher_url}/versions">版本历史</a>'
+            f'<a href="/api/teachers/{teacher_url}/skill">下载 Skill</a>'
+        )
     head, tail = _REVIEW_HTML.split("__CONTENT__", 1)
     replacements = [
         ("__CSS__", _REVIEW_CSS),
@@ -3864,16 +5043,7 @@ def _review_page(
         ("__DASHBOARD_URL__", f"/dashboard/{teacher_url}"),
         ("__REPORT_URL__", f"/report/{teacher_url}"),
         ("__DOWNLOAD_URL__", f"/report/{teacher_url}/download"),
-        (
-            "__REGEN_DISABLED__",
-            "" if can_regenerate else 'disabled title="缺少 data/ 分析目录"',
-        ),
-        (
-            "__REGEN_HINT__",
-            "复用已入库数据重新生成"
-            if can_regenerate
-            else "缺少 data/ 分析目录，无法重新生成",
-        ),
+        ("__EDIT_LINKS__", edit_links),
         ("__PAGE_TITLE__", html.escape(title)),
         ("__TEACHER_ATTR__", html.escape(teacher, quote=True)),
         ("__TEACHER_TEXT__", html.escape(teacher)),
@@ -3886,14 +5056,6 @@ def _review_page(
         + _review_content(data)
         + _review_files_html(teacher, files_data)
         + _review_comments_html(teacher, comments, author_default=author_default)
-        + _review_changes_html(
-            teacher,
-            changes,
-            is_admin=is_admin,
-            is_reviewer=is_reviewer,
-            author_default=author_default,
-            report_text=str((data.get("report") or {}).get("text") or ""),
-        )
         + tail
     )
 
@@ -3942,6 +5104,7 @@ def create_app(workspace_root: str | Path | None = None) -> FastAPI:
         allow_api_token=_env_bool("CHECK_MENTOR_ALLOW_API_TOKEN", False),
         reviews=ReviewCommentStore(runtime / "reviews" / "comments.db"),
         changes=ReviewChangeStore(runtime / "reviews" / "changes.db"),
+        versions=ReportVersionStore(runtime / "reports" / "versions.db"),
         teacher_status=TeacherStatusStore(
             runtime / "reviews" / "teacher_status.db"
         ),
@@ -4025,41 +5188,102 @@ def create_app(workspace_root: str | Path | None = None) -> FastAPI:
         gate_response = _gate(settings, request)
         if gate_response is not None:
             return _apply_security_headers(gate_response, request, nonce)
-        if _is_reviewer(getattr(request.state, "user", None)) and not _reviewer_allowed(
+        user = getattr(request.state, "user", None)
+        if _is_reviewer(user) and not _reviewer_allowed(
             request.method, request.url.path
         ):
             return _apply_security_headers(
                 _reviewer_forbidden(request), request, nonce
             )
+        if _is_editor(user) and not _editor_allowed(
+            request.method, request.url.path
+        ):
+            return _apply_security_headers(
+                _editor_forbidden(request), request, nonce
+            )
         response = await call_next(request)
         return _apply_security_headers(response, request, nonce)
 
-    @app.get("/", response_class=HTMLResponse)
-    def index(request: Request) -> HTMLResponse:
+    def _page(
+        request: Request,
+        *,
+        page: str,
+        title: str,
+        eyebrow: str,
+        lede: str,
+        content: str,
+    ) -> HTMLResponse:
         session = getattr(request.state, "session", None)
         user = getattr(request.state, "user", None)
         is_reviewer = _is_reviewer(user)
+        is_editor = _is_editor(user)
+        is_admin = _is_admin(request, settings)
         csrf = session.csrf_token if session else ""
-        hero_text = (
-            "浏览导师个人主页、官方报告与提交对比，并在对比页提交审核意见。"
-            if is_reviewer
-            else "从导师主页开始浏览非官方 AI 介绍与公开信息；上传教师论文 PDF、"
-            "ZIP 提交包或 Markdown 可自动完成原文解析、分析、成文，并单独生成官方报告。"
-        )
         body = (
             _INDEX_HTML.replace("__CSS__", _INDEX_CSS)
+            .replace("__PAGE_CONTENT__", content)
+            .replace("__PAGE_TITLE__", html.escape(title))
+            .replace("__PAGE_LEDE__", html.escape(lede))
+            .replace("__PAGE__", html.escape(page, quote=True))
+            .replace("__EYEBROW__", html.escape(eyebrow))
+            .replace(
+                "__NAV__",
+                _site_nav(
+                    is_reviewer=is_reviewer,
+                    is_editor=is_editor,
+                    is_admin=is_admin,
+                    page=page,
+                ),
+            )
+            .replace("__GITHUB_URL__", GITHUB_URL)
             .replace("__CSRF__", html.escape(csrf, quote=True))
             .replace("__AUTH_MODE__", settings.auth_mode)
             .replace("__IS_REVIEWER__", "1" if is_reviewer else "0")
-            .replace(
-                "__IS_ADMIN__",
-                "1" if _is_admin(request, settings) else "0",
-            )
-            .replace("__HERO_TEXT__", html.escape(hero_text))
+            .replace("__IS_EDITOR__", "1" if is_editor else "0")
+            .replace("__IS_ADMIN__", "1" if is_admin else "0")
             .replace("__ACCOUNT_BLOCK__", _account_block(request, settings))
             .replace("__NONCE__", html.escape(request.state.csp_nonce, quote=True))
         )
         return HTMLResponse(body)
+
+    @app.get("/", response_class=HTMLResponse)
+    def index(request: Request) -> HTMLResponse:
+        is_reviewer = _is_reviewer(getattr(request.state, "user", None))
+        lede = (
+            "浏览导师个人主页、官方报告与提交对比，并在对比页提交审核意见。"
+            if is_reviewer
+            else "浏览教师非官方主页、研究方向与公开学术信息。上传生成与审核功能已拆分为独立页面，可从顶部导航进入。"
+        )
+        return _page(
+            request,
+            page="gallery",
+            title="导师主页与学术画像",
+            eyebrow="CHECK-MENTOR · FACULTY HOMEPAGES",
+            lede=lede,
+            content=_GALLERY_HTML,
+        )
+
+    @app.get("/upload", response_class=HTMLResponse)
+    def upload_page(request: Request) -> HTMLResponse:
+        return _page(
+            request,
+            page="upload",
+            title="上传与生成",
+            eyebrow="CHECK-MENTOR · INGESTION",
+            lede="上传教师论文 PDF、ZIP 提交包或 Markdown，系统会自动完成原文解析、分析、成文与报告生成。任务按提交顺序排队。",
+            content=_UPLOAD_HTML,
+        )
+
+    @app.get("/review", response_class=HTMLResponse)
+    def review_index(request: Request) -> HTMLResponse:
+        return _page(
+            request,
+            page="review",
+            title="审核工作台",
+            eyebrow="CHECK-MENTOR · REVIEW",
+            lede="查看教师通过状态与产物。点击“审核对比”进入单教师页面，可提交审核意见；报告修改请在“编辑报告”页完成。",
+            content=_REVIEW_INDEX_HTML,
+        )
 
     @app.get("/login", response_class=HTMLResponse)
     def login_form(request: Request, next: str = "/") -> HTMLResponse:
@@ -4352,6 +5576,7 @@ def create_app(workspace_root: str | Path | None = None) -> FastAPI:
             )
             review_cleanup["comments"] = cfg.reviews.delete_for_teacher(teacher)
             review_cleanup["changes"] = cfg.changes.delete_for_teacher(teacher)
+            review_cleanup["versions"] = cfg.versions.delete_for_teacher(teacher)
             backups = cfg.workspace / "runtime" / "reviews" / "backups"
             review_cleanup["backups"] = 0
             if backups.is_dir():
@@ -4808,7 +6033,8 @@ def create_app(workspace_root: str | Path | None = None) -> FastAPI:
         is_reviewer = _is_reviewer(user)
         cfg = _settings(request)
         is_admin = _is_admin(request, settings)
-        can_view_files = is_reviewer or is_admin
+        can_edit = _can_edit_reports(request, settings)
+        can_view_files = is_reviewer or _is_editor(user) or is_admin
         comments = cfg.reviews.list(teacher)
         changes = cfg.changes.list_for_teacher(teacher)
         files_data = (
@@ -4823,6 +6049,8 @@ def create_app(workspace_root: str | Path | None = None) -> FastAPI:
                 nonce=request.state.csp_nonce,
                 is_reviewer=is_reviewer,
                 is_admin=is_admin,
+                can_edit=can_edit,
+                username=user.username if user else "",
                 comments=comments,
                 changes=changes,
                 files_data=files_data,
@@ -5077,5 +6305,449 @@ def create_app(workspace_root: str | Path | None = None) -> FastAPI:
             _report_page(teacher, text),
             headers={"Cache-Control": "no-store"},
         )
+
+    # ------------------------------------------------------------------
+    # 报告编辑、AI 协同修改、版本历史与 Skill 下载
+    # ------------------------------------------------------------------
+
+    @app.get("/report/{teacher}/edit", response_class=HTMLResponse)
+    def report_edit_page(request: Request, teacher: str) -> HTMLResponse:
+        _require_report_editor(request)
+        cfg = _settings(request)
+        teacher = _review_teacher_or_404(cfg, teacher)
+        content, latest = _ensure_versions_current(cfg, teacher)
+        session = getattr(request.state, "session", None)
+        return HTMLResponse(
+            _editor_page(
+                teacher,
+                content,
+                username=_current_author(request),
+                version=int(latest.get("version") or 1),
+                csrf=session.csrf_token if session else "",
+                nonce=request.state.csp_nonce,
+                auth_mode=cfg.auth_mode,
+                sidebar_html=_editor_left_sidebar_html(teacher, cfg.workspace),
+            ),
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/report/{teacher}/versions", response_class=HTMLResponse)
+    def report_versions_page(request: Request, teacher: str) -> HTMLResponse:
+        _require_report_editor(request)
+        cfg = _settings(request)
+        teacher = _review_teacher_or_404(cfg, teacher)
+        _, latest = _ensure_versions_current(cfg, teacher)
+        versions = cfg.versions.list(teacher)
+        return _page(
+            request,
+            page="versions",
+            title=f"版本历史 · {teacher}",
+            eyebrow="CHECK-MENTOR · VERSION HISTORY",
+            lede="每次保存都会生成新版本；作者由登录账号强制署名，恢复旧版本也不会删除历史。",
+            content=_versions_content_html(
+                teacher, versions, int(latest.get("version") or 1)
+            ),
+        )
+
+    @app.get("/admin/users", response_class=HTMLResponse)
+    def admin_users_page(request: Request) -> HTMLResponse:
+        _require_admin(request, "仅管理员可以管理账号")
+        cfg = _settings(request)
+        users = cfg.auth.list_users()
+        return _page(
+            request,
+            page="users",
+            title="用户管理",
+            eyebrow="CHECK-MENTOR · ACCESS CONTROL",
+            lede="创建多个审核编辑账号，控制登录、密码、启用状态与报告编辑权限。",
+            content=_users_content_html(users),
+        )
+
+    @app.post("/api/reports/{teacher}/versions")
+    async def save_report_version(request: Request, teacher: str) -> JSONResponse:
+        _require_report_editor(request)
+        cfg = _settings(request)
+        teacher = _review_teacher_or_404(cfg, teacher)
+        payload = await _json_or_form(request)
+        content = str(payload.get("content") or "")
+        message = str(payload.get("message") or "").strip()[:2000]
+        if not content.strip():
+            raise HTTPException(status_code=400, detail="报告内容不能为空")
+        if len(content) > 500_000:
+            raise HTTPException(status_code=400, detail="报告内容过长")
+        if not content.lstrip().startswith("# "):
+            raise HTTPException(status_code=400, detail="报告必须以一级标题开头")
+        current, latest = _ensure_versions_current(cfg, teacher)
+        base_version = payload.get("base_version")
+        if base_version is not None:
+            try:
+                base = int(base_version)
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail="base_version 不合法")
+            if base != int(latest.get("version") or 0):
+                raise HTTPException(
+                    status_code=409,
+                    detail="报告已被其他用户更新，请刷新后重新编辑",
+                )
+        author = _current_author(request)
+        kind = str(payload.get("kind") or "edit").strip().lower()
+        if kind not in ("edit", "ai"):
+            kind = "edit"
+        version = cfg.versions.save(
+            teacher,
+            content,
+            author=author,
+            message=message or ("AI 协同修改" if kind == "ai" else "编辑报告"),
+            kind=kind,
+            parent_version=int(latest.get("version") or 0),
+            ip=_client_ip(request),
+        )
+        _write_report_atomic(cfg.workspace, teacher, content)
+        _refresh_homepage_after_report(cfg, teacher)
+        cfg.auth.audit_event(
+            "report_version_saved",
+            author,
+            _client_ip(request),
+            teacher=teacher,
+            version=version["version"],
+            chars=len(content),
+        )
+        return JSONResponse(version, status_code=201)
+
+    @app.get("/api/reports/{teacher}/versions")
+    def list_report_versions(request: Request, teacher: str) -> dict[str, Any]:
+        _require_report_editor(request)
+        cfg = _settings(request)
+        teacher = _review_teacher_or_404(cfg, teacher)
+        _, latest = _ensure_versions_current(cfg, teacher)
+        return {
+            "teacher": teacher,
+            "latest_version": int(latest.get("version") or 1),
+            "versions": cfg.versions.list(teacher),
+        }
+
+    @app.get("/api/reports/{teacher}/versions/diff")
+    def diff_report_versions(
+        request: Request, teacher: str, from_version: int = 0, to_version: int = 0
+    ) -> dict[str, Any]:
+        _require_report_editor(request)
+        cfg = _settings(request)
+        teacher = _review_teacher_or_404(cfg, teacher)
+        _, latest = _ensure_versions_current(cfg, teacher)
+        left = int(from_version or latest.get("version") or 1)
+        right = int(to_version or latest.get("version") or 1)
+        try:
+            return cfg.versions.diff(teacher, left, right)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/reports/{teacher}/versions/{version}")
+    def get_report_version(
+        request: Request, teacher: str, version: int
+    ) -> dict[str, Any]:
+        _require_report_editor(request)
+        cfg = _settings(request)
+        teacher = _review_teacher_or_404(cfg, teacher)
+        item = cfg.versions.get(teacher, int(version))
+        if item is None:
+            raise HTTPException(status_code=404, detail="版本不存在")
+        item["html"] = _markdown_report_html(str(item.get("content") or ""))
+        return item
+
+    @app.post("/api/reports/{teacher}/versions/{version}/restore")
+    async def restore_report_version(
+        request: Request, teacher: str, version: int
+    ) -> JSONResponse:
+        _require_report_editor(request)
+        cfg = _settings(request)
+        teacher = _review_teacher_or_404(cfg, teacher)
+        item = cfg.versions.get(teacher, int(version))
+        if item is None:
+            raise HTTPException(status_code=404, detail="版本不存在")
+        payload = await _json_or_form(request)
+        author = _current_author(request)
+        message = str(payload.get("message") or "").strip()[:2000]
+        restored = cfg.versions.save(
+            teacher,
+            str(item.get("content") or ""),
+            author=author,
+            message=message or f"恢复自 v{int(version)}",
+            kind="restore",
+            parent_version=int(item.get("version") or 0),
+            ip=_client_ip(request),
+        )
+        _write_report_atomic(cfg.workspace, teacher, str(item.get("content") or ""))
+        _refresh_homepage_after_report(cfg, teacher)
+        cfg.auth.audit_event(
+            "report_version_restored",
+            author,
+            _client_ip(request),
+            teacher=teacher,
+            source_version=int(version),
+            version=restored["version"],
+        )
+        return JSONResponse(restored, status_code=201)
+
+    @app.post("/api/reports/{teacher}/preview")
+    async def preview_report(request: Request, teacher: str) -> dict[str, Any]:
+        _require_report_editor(request)
+        cfg = _settings(request)
+        teacher = _review_teacher_or_404(cfg, teacher)
+        payload = await _json_or_form(request)
+        content = str(payload.get("content") or "")
+        if len(content) > 500_000:
+            raise HTTPException(status_code=400, detail="报告内容过长")
+        return {"teacher": teacher, "html": _markdown_report_html(content)}
+
+    @app.post("/api/reports/{teacher}/ai-edit")
+    async def ai_edit_report(request: Request, teacher: str) -> dict[str, Any]:
+        _require_report_editor(request)
+        cfg = _settings(request)
+        teacher = _review_teacher_or_404(cfg, teacher)
+        payload = await _json_or_form(request)
+        content = str(payload.get("content") or "")
+        instruction = str(payload.get("instruction") or "").strip()
+        if not content.strip():
+            raise HTTPException(status_code=400, detail="当前报告不能为空")
+        if not instruction:
+            raise HTTPException(status_code=400, detail="请填写修改要求")
+        if len(instruction) > 4000:
+            raise HTTPException(status_code=400, detail="修改要求过长")
+        if not os.getenv("OPENAI_API_KEY", "").strip():
+            raise HTTPException(status_code=503, detail="服务端未配置模型 API")
+        history_lines: list[str] = []
+        raw_history = payload.get("history")
+        if isinstance(raw_history, list):
+            for item in raw_history[-10:]:
+                if not isinstance(item, dict):
+                    continue
+                role = str(item.get("role") or "").strip().lower()
+                text = str(item.get("content") or "").strip()
+                if role in ("user", "assistant") and text:
+                    history_lines.append(
+                        f"{'用户' if role == 'user' else 'AI'}: {text[:1200]}"
+                    )
+        try:
+            from .llm import create_final_llm
+            import difflib
+
+            context = build_skill_context(
+                teacher,
+                cfg.workspace,
+                max_chars=40_000,
+                include_report=False,
+            )
+            llm = create_final_llm()
+            system = (
+                "You are a meticulous co-editor of an official academic profile "
+                "report. Use only the facts in the supplied SKILL MATERIALS and "
+                "current report. Preserve the report's official, third-person "
+                "style, [^n] citations, section order, the verbatim "
+                "'教授寄语' section, and the '附录：教师提交原文'. Do not invent "
+                "facts, titles, authors, DOIs, metrics, awards, or affiliations. "
+                "Return ONLY the complete revised Markdown report, starting with "
+                "'# '. Do not wrap it in code fences."
+            )
+            user = (
+                "SKILL MATERIALS:\n"
+                + context
+                + "\n\nCURRENT REPORT:\n"
+                + content
+                + (
+                    "\n\nCONVERSATION SO FAR:\n" + "\n".join(history_lines)
+                    if history_lines
+                    else ""
+                )
+                + "\n\nUSER EDIT INSTRUCTION:\n"
+                + instruction
+                + "\n\nRewrite the complete report now."
+            )
+            result = llm.invoke([("system", system), ("human", user)])
+            text = getattr(result, "content", result)
+            if isinstance(text, list):
+                text = "".join(
+                    str(item.get("text") if isinstance(item, dict) else item)
+                    for item in text
+                )
+            text = str(text or "").strip()
+            text = re.sub(r"^```(?:markdown)?\s*", "", text)
+            text = re.sub(r"\s*```$", "", text).strip()
+            if not text.startswith("# ") or "## " not in text:
+                raise ValueError("模型返回的报告格式不完整")
+            diff_text = "".join(
+                difflib.unified_diff(
+                    content.splitlines(keepends=True),
+                    text.splitlines(keepends=True),
+                    fromfile="current",
+                    tofile="ai",
+                    lineterm="\n",
+                )
+            )
+            if len(diff_text) > 200_000:
+                diff_text = diff_text[:200_000] + "\n...（差异过长，已截断）"
+            author = _current_author(request)
+            cfg.auth.audit_event(
+                "report_ai_edit",
+                author,
+                _client_ip(request),
+                teacher=teacher,
+                chars=len(text),
+            )
+            return {
+                "teacher": teacher,
+                "content": text,
+                "diff": diff_text,
+                "model": os.getenv("LLM_MODEL_FINAL", "").strip(),
+            }
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.exception("AI report edit failed")
+            raise HTTPException(status_code=502, detail=f"AI 修改失败: {exc}") from exc
+
+    @app.get("/api/teachers/{teacher}/skill")
+    def download_teacher_skill(request: Request, teacher: str) -> Response:
+        _require_report_editor(request)
+        cfg = _settings(request)
+        teacher = _review_teacher_or_404(cfg, teacher)
+        try:
+            data, filename, manifest = build_teacher_skill(
+                teacher, cfg.workspace
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("Skill build failed")
+            raise HTTPException(status_code=500, detail=f"Skill 打包失败: {exc}") from exc
+        cfg.auth.audit_event(
+            "skill_downloaded",
+            _current_author(request),
+            _client_ip(request),
+            teacher=teacher,
+            files=len(manifest.get("files") or []),
+        )
+        return Response(
+            content=data,
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": (
+                    "attachment; filename=\"check-mentor-skill.zip\"; "
+                    f"filename*=UTF-8''{quote(filename)}"
+                ),
+                "Cache-Control": "no-store",
+            },
+        )
+
+    # ------------------------------------------------------------------
+    # 管理员：账号创建与登录控制
+    # ------------------------------------------------------------------
+
+    @app.get("/api/admin/users")
+    def admin_list_users(request: Request) -> dict[str, Any]:
+        _require_admin(request, "仅管理员可以管理账号")
+        users = _settings(request).auth.list_users()
+        return {"users": users, "count": len(users)}
+
+    @app.post("/api/admin/users")
+    async def admin_create_user(request: Request) -> JSONResponse:
+        _require_admin(request, "仅管理员可以管理账号")
+        cfg = _settings(request)
+        payload = await _json_or_form(request)
+        username = str(payload.get("username") or "").strip()
+        password = str(payload.get("password") or "")
+        role = str(payload.get("role") or "editor").strip().lower()
+        if role not in ("editor", "admin"):
+            raise HTTPException(status_code=400, detail="角色只能是 editor 或 admin")
+        try:
+            user = cfg.auth.create_user(
+                username,
+                password,
+                role="admin" if role == "admin" else "user",
+                can_edit=role == "editor",
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        cfg.auth.audit_event(
+            "admin_user_created",
+            _current_author(request),
+            _client_ip(request),
+            target=user.username,
+            role=role,
+        )
+        return JSONResponse(
+            {
+                "id": user.id,
+                "username": user.username,
+                "role": user.role,
+                "can_edit": user.can_edit,
+            },
+            status_code=201,
+        )
+
+    @app.post("/api/admin/users/{username}/password")
+    async def admin_set_user_password(request: Request, username: str) -> dict[str, Any]:
+        _require_admin(request, "仅管理员可以管理账号")
+        cfg = _settings(request)
+        payload = await _json_or_form(request)
+        try:
+            cfg.auth.set_password(username, str(payload.get("password") or ""))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        cfg.auth.audit_event(
+            "admin_password_reset",
+            _current_author(request),
+            _client_ip(request),
+            target=username,
+        )
+        return {"status": "ok", "username": username}
+
+    @app.post("/api/admin/users/{username}/disabled")
+    async def admin_set_user_disabled(request: Request, username: str) -> dict[str, Any]:
+        _require_admin(request, "仅管理员可以管理账号")
+        cfg = _settings(request)
+        if username == _current_author(request):
+            raise HTTPException(status_code=400, detail="不能禁用当前登录账号")
+        payload = await _json_or_form(request)
+        disabled = bool(payload.get("disabled"))
+        try:
+            cfg.auth.set_disabled(username, disabled)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        cfg.auth.audit_event(
+            "admin_user_disabled" if disabled else "admin_user_enabled",
+            _current_author(request),
+            _client_ip(request),
+            target=username,
+        )
+        return {"status": "ok", "username": username, "disabled": disabled}
+
+    @app.delete("/api/admin/users/{username}")
+    def admin_delete_user(request: Request, username: str) -> dict[str, Any]:
+        _require_admin(request, "仅管理员可以管理账号")
+        cfg = _settings(request)
+        if username == _current_author(request):
+            raise HTTPException(status_code=400, detail="不能删除当前登录账号")
+        users = cfg.auth.list_users()
+        target = next((item for item in users if item["username"] == username), None)
+        if target is None:
+            raise HTTPException(status_code=404, detail="用户不存在")
+        if target.get("role") == "admin":
+            admins = [
+                item for item in users
+                if item.get("role") == "admin" and not item.get("disabled")
+            ]
+            if len(admins) <= 1:
+                raise HTTPException(status_code=400, detail="不能删除最后一个管理员")
+        try:
+            cfg.auth.delete_user(username)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        cfg.auth.audit_event(
+            "admin_user_deleted",
+            _current_author(request),
+            _client_ip(request),
+            target=username,
+        )
+        return {"status": "ok", "username": username}
 
     return app

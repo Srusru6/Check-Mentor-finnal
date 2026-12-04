@@ -9,6 +9,7 @@ from core.auto_report import run_pdf_report, run_pdf_reports_batch
 from core.ingestion import (
     SubmissionAdapter,
     discover_submission_teacher,
+    extract_submission_snapshot,
     extract_teacher_requirements,
     resolve_sources,
 )
@@ -393,6 +394,74 @@ def test_batch_processes_every_submission(tmp_path, monkeypatch):
     assert summary["failed"] == 0
     assert {report["teacher"] for report in summary["reports"]} == {"教师甲", "教师乙"}
     assert (tmp_path / "output" / "pdf_report_batch.json").exists()
+
+
+def test_teacher_requirements_keep_message_after_publication_table(tmp_path):
+    document = """# 王教授「学术码头」导师学术画像——提交材料
+
+> **使用说明**：本文档供提交时直接复制使用。
+> 提交前建议由王老师本人审阅定稿。
+
+## 一、导师基本信息
+
+| 字段 | 内容 |
+| --- | --- |
+| 姓名 | 王老师 |
+| 单位 | 物理学院 |
+
+### 个人简介（供「简介」栏填写）
+
+王老师研究量子材料与拓扑物态。
+
+### 研究方向简介（供「研究方向」栏填写）
+
+课题组聚焦拓扑量子物态与量子输运。
+
+## 二、代表性论文（1 篇）
+
+| # | 标题 |
+| --- | --- |
+| 1 | Paper Title That Must Not Appear |
+
+## 三、导师寄语
+
+欢迎对拓扑物态感兴趣的同学加入课题组！
+
+## 四、备选论文
+
+| # | 标题 |
+| --- | --- |
+| 1 | Backup Paper Must Not Appear |
+"""
+    root = tmp_path / "submission"
+    root.mkdir()
+    (root / "submission.json").write_text(
+        json.dumps(
+            {
+                "teacher": {"name": "王老师", "institute": "物理学院"},
+                "sections": [{"title": "", "format": "md", "content": document}],
+                "publications": [],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    requirements = extract_teacher_requirements(root)
+    snapshot = extract_submission_snapshot(root, teacher="王老师")
+
+    assert "王老师研究量子材料" in requirements
+    assert "聚焦拓扑量子物态" in requirements
+    assert "欢迎对拓扑物态感兴趣" in requirements
+    assert "使用说明" not in requirements
+    assert "Paper Title That Must Not Appear" not in requirements
+    assert "Backup Paper Must Not Appear" not in requirements
+
+    assert "王老师研究量子材料" in snapshot["profile"]
+    assert "聚焦拓扑量子物态" in snapshot["profile"]
+    assert "使用说明" not in snapshot["profile"]
+    assert "Paper Title That Must Not Appear" not in snapshot["profile"]
+    assert "欢迎对拓扑物态感兴趣" in snapshot["requirements"]
 
 
 def test_teacher_requirements_exclude_publications(tmp_path):

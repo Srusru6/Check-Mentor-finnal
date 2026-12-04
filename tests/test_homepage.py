@@ -30,7 +30,7 @@ def _seed_workspace(root: Path, teacher: str = "李老师") -> Path:
         data_root / "metadata_items.json",
         {
             "p1.md": {
-                "title": "Paper One <script>alert(1)</script>",
+                "title": "Topological Edge States in Quantum Wells",
                 "authors": ["Alice", "Bob", "Carol", "Dave"],
                 "doi": "10.1234/p1",
                 "publish_date": "2025-01",
@@ -88,7 +88,7 @@ def _seed_workspace(root: Path, teacher: str = "李老师") -> Path:
         {
             "teacher": teacher,
             "institute": "北京大学物理学院",
-            "profile": "课题组聚焦拓扑物态与量子输运，关注二维材料中的新奇量子相。",
+            "profile": "课题组聚焦拓扑物态与量子输运，关注二维材料中的新奇量子相。<script>alert(1)</script>",
             "requirements": "招收有好奇心的本科生。",
         },
     )
@@ -193,6 +193,24 @@ def test_collect_materials_uses_department_directory(tmp_path):
     assert "旧单位" not in text
 
 
+def test_collect_materials_prefers_and_normalizes_submitted_institute(tmp_path):
+    teacher = "李老师"
+    data_root = _seed_workspace(tmp_path, teacher)
+    _write_json(
+        data_root / "submission_snapshot.json",
+        {"teacher": teacher, "institute": "光学所"},
+    )
+    (tmp_path / "mnote.txt").write_text(
+        f"{teacher}\t理论物理研究所\n", encoding="utf-8"
+    )
+
+    materials = collect_materials(teacher, tmp_path, include_web=False)
+
+    # 教师本人填写的“光学所”应优先于管理员表中的旧单位，并规范为全称。
+    assert materials["department"] == "现代光学研究所"
+    assert materials["affiliation"] == "现代光学研究所"
+
+
 def test_collect_materials_keeps_publication_stats_when_web_runs(
     tmp_path, monkeypatch
 ):
@@ -251,6 +269,36 @@ def test_validate_content_drops_student_message_without_teacher_source(tmp_path)
     )
 
     assert content["student_message"] == ""
+
+
+def test_validate_content_uses_verbatim_teacher_message(tmp_path):
+    teacher = "李老师"
+    _seed_workspace(tmp_path, teacher)
+    materials = collect_materials(teacher, tmp_path, include_web=False)
+    materials["requirements"] = (
+        "研究方向：拓扑物态。\n\n"
+        "## 导师寄语\n\n"
+        "同学们好，这是老师提交的原文寄语。"
+    )
+    materials["profile"] = ""
+
+    content = _validate_content(
+        {
+            "headline": "主页",
+            "tagline": "副标题",
+            "intro": "介绍。",
+            "core_contributions": "贡献。",
+            "research_areas": [],
+            "field_frontiers": [],
+            "selected_works": [],
+            "web_highlights": [],
+            "student_message": "模型改写后的寄语。",
+        },
+        materials,
+        "Chinese",
+    )
+
+    assert content["student_message"] == "同学们好，这是老师提交的原文寄语。"
 
 
 def test_render_homepage_uses_materials_stats_over_stale_payload(tmp_path):
@@ -357,14 +405,18 @@ def test_report_markdown_is_rendered_safely_with_footnotes():
 
 def test_paper_table_renders_all_papers_by_default():
     papers = [
-        {"title": f"Paper {index}", "year": 2020, "venue": "Venue"}
+        {
+            "title": f"Topological quantum transport in device {index}",
+            "year": 2020,
+            "venue": "Venue",
+        }
         for index in range(70)
     ]
 
     text = _paper_table(papers)
 
-    assert "Paper 0" in text
-    assert "Paper 69" in text
+    assert "Topological quantum transport in device 0" in text
+    assert "Topological quantum transport in device 69" in text
     assert text.count("<tr>") == 71  # 70 行论文 + 1 行表头
 
 
@@ -389,7 +441,7 @@ def test_build_homepage_fallback_is_unofficial_and_self_contained(tmp_path):
     assert "未经教师本人确认" in text
     assert "拓扑物态与量子输运" in text
     assert "Paper Two" in text
-    assert "Paper One" in text
+    assert "Topological Edge States in Quantum Wells" in text
     assert "核心研究贡献" in text
     assert "领域前沿与热点问题" in text
     assert "教授寄语" in text
@@ -478,7 +530,9 @@ def test_build_homepage_validates_ai_output_and_web_urls(tmp_path):
     ]
     selected_titles = [work["title"] for work in content["selected_works"]]
     assert "Paper Two" in selected_titles
-    assert any(title.startswith("Paper One") for title in selected_titles)
+    assert any(
+        title.startswith("Topological Edge States") for title in selected_titles
+    )
     assert "Invented Paper" not in selected_titles
     assert [item["url"] for item in content["web_highlights"]] == [
         "https://example.org/public-item"

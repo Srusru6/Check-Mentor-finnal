@@ -107,6 +107,54 @@ def test_build_review_reports_coverage_and_extras(tmp_path):
     assert any(item["doi"] == "10.9999/external" for item in extras)
 
 
+def test_review_separates_teacher_content_from_submission_template(tmp_path):
+    teacher = "王老师"
+    data_root = tmp_path / "data" / teacher
+    data_root.mkdir(parents=True)
+    document = (
+        "# 王教授「学术码头」导师学术画像——提交材料\n\n"
+        "> **使用说明**：本文档供提交时直接复制使用。\n\n"
+        "### 个人简介（供「简介」栏填写）\n\n"
+        "王老师研究量子材料与拓扑物态。\n\n"
+        "### 研究方向简介（供「研究方向」栏填写）\n\n"
+        "课题组聚焦拓扑量子物态与量子输运。\n\n"
+        "## 二、代表性论文（1 篇）\n\n"
+        "| # | 标题 |\n| --- | --- |\n| 1 | Paper Title Must Not Appear |\n\n"
+        "## 三、导师寄语\n\n"
+        "欢迎对拓扑物态感兴趣的同学加入课题组！\n"
+    )
+    (data_root / "submission_snapshot.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "captured_at": "2026-12-04T00:00:00+00:00",
+                "source": "submission.zip",
+                "teacher": teacher,
+                "institute": "物理学院",
+                "requirements": document,
+                "profile": document,
+                "publications": [],
+                "files": [],
+                "notes": "",
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    review = build_review(teacher, tmp_path)
+    submission = review["submission"]
+
+    assert "王老师研究量子材料" in submission["profile"]
+    assert "聚焦拓扑量子物态" in submission["profile"]
+    assert "使用说明" not in submission["profile"]
+    assert "Paper Title Must Not Appear" not in submission["profile"]
+    assert "欢迎对拓扑物态感兴趣" in submission["teacher_message"]
+    assert "聚焦拓扑量子物态" in submission["requirements_text"]
+    assert "使用说明" not in submission["requirements"]
+    assert "Paper Title Must Not Appear" not in submission["requirements"]
+
+
 def test_build_review_falls_back_to_metadata_without_snapshot(tmp_path):
     data_root = tmp_path / "data" / "历史老师"
     data_root.mkdir(parents=True)

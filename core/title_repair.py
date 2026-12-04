@@ -181,6 +181,21 @@ def strip_author_year_prefix(value: Any) -> str:
 
 def is_weak_title(value: Any) -> bool:
     """判断标题是否只是 DOI / 文件名 / 期刊名等占位符。"""
+    raw = str(value or "").strip()
+    if raw:
+        # MathML / HTML 标签或实体说明标题来自元数据转义，需要重新检索。
+        if "<" in raw or re.search(r"&[A-Za-z]+;", raw):
+            return True
+        # 01_2026_EES_Ligand... / paper_eafbbc0a 这类文件名式标题。
+        if "_" in raw and not re.search(r"\s", raw) and re.search(r"\d", raw):
+            return True
+        if re.match(r"^(?:paper|article|manuscript|file|doc)[ _-]*\d+$", raw, re.I):
+            return True
+        # Nat. Mater.-s41563-026-02750-z / s41567 025 03027 z 这类期刊缩写+文章号
+        if re.search(r"\bs\d{5}[-_ ]?\d{3,}", raw, re.I):
+            return True
+        if re.fullmatch(r"\d{1,4}", raw):
+            return True
     text = normalize_title_text(value)
     if not text:
         return True
@@ -189,10 +204,13 @@ def is_weak_title(value: Any) -> bool:
         return True
     if low in {
         "article", "letter", "review", "abstract", "contents", "introduction",
+        "science journals — aaas", "science journals - aaas", "science journals",
         "research group context", "abstract (public metadata)",
         "supplementary materials", "supplementary material",
         "摘要", "引言", "结论", "参考文献", "目录", "致谢", "附录",
     }:
+        return True
+    if low.startswith("science journals") and "aaas" in low:
         return True
     if _WEAK_PREFIX.search(text):
         return True
@@ -507,8 +525,9 @@ def _catalog_title(catalog: dict[str, Any], doi: str, weak_title: str) -> str:
     for paper in catalog.get("papers") or []:
         if not isinstance(paper, dict):
             continue
-        candidate = normalize_title_text(paper.get("title"))
-        if not candidate or is_weak_title(candidate):
+        raw_candidate = paper.get("title")
+        candidate = normalize_title_text(raw_candidate)
+        if not candidate or is_weak_title(raw_candidate):
             continue
         if key and str(paper.get("doi") or "").strip().lower() == key:
             return candidate
@@ -517,8 +536,9 @@ def _catalog_title(catalog: dict[str, Any], doi: str, weak_title: str) -> str:
     for paper in catalog.get("papers") or []:
         if not isinstance(paper, dict):
             continue
-        candidate = normalize_title_text(paper.get("title"))
-        if candidate and not is_weak_title(candidate):
+        raw_candidate = paper.get("title")
+        candidate = normalize_title_text(raw_candidate)
+        if candidate and not is_weak_title(raw_candidate):
             if normalize_title_text(paper.get("title")).lower() == normalized_weak:
                 return candidate
     return ""
@@ -531,10 +551,11 @@ def _update_catalog_titles(
     for paper in catalog.get("papers") or []:
         if not isinstance(paper, dict):
             continue
-        current = normalize_title_text(paper.get("title"))
+        raw_current = paper.get("title")
+        current = normalize_title_text(raw_current)
         doi = str(paper.get("doi") or "").strip().lower()
         replacement = title_by_doi.get(doi) if doi else ""
-        if not replacement and is_weak_title(current):
+        if not replacement and is_weak_title(raw_current):
             replacement = title_by_weak.get(current.lower()) or ""
         if replacement and replacement != current:
             paper["title"] = replacement
@@ -548,9 +569,10 @@ def _update_title_fields(
     changed = 0
     if isinstance(value, dict):
         doi = str(value.get("doi") or "").strip().lower()
-        current = normalize_title_text(value.get("title"))
+        raw_current = value.get("title")
+        current = normalize_title_text(raw_current)
         replacement = title_by_doi.get(doi) if doi else ""
-        if not replacement and current and is_weak_title(current):
+        if not replacement and current and is_weak_title(raw_current):
             replacement = title_by_weak.get(current.lower()) or ""
         if replacement and replacement != current:
             value["title"] = replacement
@@ -616,6 +638,78 @@ def _propagate_to_logs(
     return changed
 
 
+def repair_submission_snapshot_titles(data_root: str | Path) -> int:
+    """用已修复的元数据 / 公开记录补齐提交快照中的弱论文标题。"""
+    data_root = Path(data_root)
+    snapshot_path = data_root / "submission_snapshot.json"
+    snapshot = _read_json(snapshot_path)
+    if not snapshot:
+        return 0
+    metadata = _read_json(data_root / "metadata_items.json")
+    catalog = _read_json(data_root / "publication_catalog.json")
+    by_doi: dict[str, str] = {}
+    by_title: dict[str, str] = {}
+    by_stem: dict[str, dict[str, str]] = {}
+    for filename, info in metadata.items():
+        if not isinstance(info, dict):
+            continue
+        title = normalize_title_text(info.get("title"))
+        if not title or is_weak_title(title):
+            continue
+        doi = str(info.get("doi") or "").strip()
+        if doi:
+            by_doi[doi.lower()] = title
+        by_title[title.lower()] = title
+        by_stem[Path(str(filename)).stem.lower()] = {"title": title, "doi": doi}
+    for paper in catalog.get("papers") or []:
+        if not isinstance(paper, dict):
+            continue
+        title = normalize_title_text(paper.get("title"))
+        if not title or is_weak_title(title):
+            continue
+        doi = str(paper.get("doi") or "").strip().lower()
+        if doi:
+            by_doi.setdefault(doi, title)
+    manifest = _read_json(data_root / "ingestion_manifest.json")
+    by_source: dict[str, dict[str, str]] = {}
+    for record in manifest.get("papers") or []:
+        if not isinstance(record, dict):
+            continue
+        source = Path(str(record.get("source") or "")).name.lower()
+        info = by_stem.get(str(record.get("stem") or "").lower())
+        if source and info:
+            by_source[source] = info
+    changed = 0
+    for pub in snapshot.get("publications") or []:
+        if not isinstance(pub, dict):
+            continue
+        old = str(pub.get("title") or "").strip()
+        if not is_weak_title(old):
+            continue
+        doi = str(pub.get("doi") or "").strip().lower()
+        new_title = by_doi.get(doi, "") if doi else ""
+        if not new_title:
+            new_title = by_title.get(normalize_title_text(old).lower(), "")
+        info: dict[str, str] | None = None
+        if not new_title:
+            pdf_name = Path(str(pub.get("pdf") or "")).name.lower()
+            info = by_source.get(pdf_name)
+            if info:
+                new_title = info.get("title", "")
+        if not new_title or is_weak_title(new_title):
+            continue
+        pub["title"] = new_title
+        if info and not str(pub.get("doi") or "").strip() and info.get("doi"):
+            pub["doi"] = info["doi"]
+        doi = str(pub.get("doi") or "").strip()
+        if doi and not str(pub.get("url") or "").strip():
+            pub["url"] = f"https://doi.org/{doi}"
+        changed += 1
+    if changed:
+        _write_json(snapshot_path, snapshot)
+    return changed
+
+
 def repair_metadata_titles(
     data_root: str | Path,
     *,
@@ -637,8 +731,9 @@ def repair_metadata_titles(
     for filename, info in metadata.items():
         if not isinstance(info, dict):
             continue
-        old = normalize_title_text(info.get("title"))
-        if not is_weak_title(old):
+        raw_old = info.get("title")
+        old = normalize_title_text(raw_old)
+        if not is_weak_title(raw_old):
             continue
         doi = str(info.get("doi") or "").strip()
         new_title = _catalog_title(catalog, doi, old)
@@ -677,8 +772,9 @@ def repair_metadata_titles(
     for paper in catalog.get("papers") or []:
         if not isinstance(paper, dict):
             continue
-        old = normalize_title_text(paper.get("title"))
-        if not is_weak_title(old):
+        raw_old = paper.get("title")
+        old = normalize_title_text(raw_old)
+        if not is_weak_title(raw_old):
             continue
         doi = str(paper.get("doi") or "").strip()
         new_title = title_by_doi.get(doi.lower()) if doi else ""
@@ -703,11 +799,13 @@ def repair_metadata_titles(
     teacher = data_root.name
     changed_cache = _propagate_to_caches(teacher, title_by_doi, title_by_weak)
     changed_logs = _propagate_to_logs(teacher, title_by_doi, title_by_weak)
+    changed_submission = repair_submission_snapshot_titles(data_root)
 
     return {
         "teacher": teacher,
         "changed": len(changes),
         "cache_fields": changed_cache,
         "log_fields": changed_logs,
+        "submission_fields": changed_submission,
         "changes": changes,
     }

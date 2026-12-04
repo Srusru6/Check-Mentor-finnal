@@ -473,6 +473,17 @@ class WorkflowOrchestrator:
             except Exception as exc:
                 print(f"  ⚠️ Bohrium 记录合并失败，跳过: {exc}")
 
+        # 步骤 1.65: 公开发表记录就绪后再次修复弱标题，让同一次运行中的
+        # 报告、主页和参考文章尽量使用真实标题。
+        try:
+            from .title_repair import repair_metadata_titles
+
+            repaired = repair_metadata_titles(self.data_root)
+            if repaired.get("changed"):
+                print(f"  -> 已用公开记录修复 {repaired['changed']} 个标题")
+        except Exception as exc:
+            print(f"  ⚠️ 标题二次修复失败，跳过: {exc}")
+
         # 步骤 1.7: 教师提交论文不足时，从公开发表记录补充最新论文
         supplement_added: list[dict[str, Any]] = []
         try:
@@ -760,6 +771,16 @@ class WorkflowOrchestrator:
                 ("\n\n" + references) if references else ""
             )
             print("  ⚠️ 模型写作不可用，已生成确定性回退报告。")
+
+        # 教授寄语与提交原文附件由确定性代码处理，不走写作模型。
+        if translated_report and report_payload is not None:
+            from .report_writer import finalize_report_with_teacher_text
+
+            translated_report = finalize_report_with_teacher_text(
+                translated_report,
+                report_payload,
+                self.output_language,
+            )
 
         # 步骤 5: 保存最终报告
         report_filename = config.OUTPUT_DIR / f"{self.professor_name}_final_report.md"
