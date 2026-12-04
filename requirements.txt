@@ -10,11 +10,15 @@ google-generativeai
 dashscope>=1.15.0
 
 # Document processing
+# NOTE: pymupdf4llm 2.0 on PyPI is an empty transition package; the actual
+# 4llm code lives in the 1.x releases (versioned in lock-step with pymupdf).
+# Pin below 2 until PyMuPDF 2.x ships the module itself.
 pymupdf>=1.24.0
-pymupdf4llm>=0.0.20
+pymupdf4llm>=0.0.20,<2
 
 # Utilities
 python-dotenv>=1.0.0
+PyYAML>=6.0
 tqdm>=4.66.0
 requests>=2.31.0
 beautifulsoup4>=4.12.0

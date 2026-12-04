@@ -3,7 +3,8 @@ FROM python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
-    CHECK_MENTOR_WORKSPACE=/app/workspace
+    CHECK_MENTOR_WORKSPACE=/app/workspace \
+    HOST=0.0.0.0
 
 WORKDIR /app
 
@@ -29,4 +30,8 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
 # A single worker is required by the in-process job queue. For horizontal
 # scaling, replace the executor with an external queue (Celery/RQ) or run
 # multiple independent instances behind a queue-aware router.
-CMD ["uvicorn", "server:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--proxy-headers", "--forwarded-allow-ips", "*"]
+#
+# server.py enables proxy headers only for FORWARDED_ALLOW_IPS (default:
+# 127.0.0.1). Set it to your reverse proxy's address; never use "*" on a
+# publicly reachable socket.
+CMD ["python", "server.py"]

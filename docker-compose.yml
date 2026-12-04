@@ -6,7 +6,12 @@ services:
       - .env
     environment:
       CHECK_MENTOR_WORKSPACE: /app/workspace
-      # Optional: require a Bearer token for upload / job APIs.
+      # Container must listen on all interfaces for the published port.
+      HOST: 0.0.0.0
+      # Only trust X-Forwarded-* from the reverse proxy, never "*".
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1}
+      # Session login is the default; token is the legacy machine mode.
+      CHECK_MENTOR_AUTH_MODE: ${CHECK_MENTOR_AUTH_MODE:-session}
       CHECK_MENTOR_API_TOKEN: ${CHECK_MENTOR_API_TOKEN:-}
     ports:
       - "${CHECK_MENTOR_PORT:-8000}:8000"

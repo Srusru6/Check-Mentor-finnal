@@ -23,6 +23,8 @@ def _create_openai_compatible(model: str) -> ChatOpenAI:
         openai_api_key=config.OPENAI_API_KEY,
         base_url=config.OPENAI_API_BASE,
         temperature=config.LLM_TEMPERATURE,
+        timeout=config.LLM_TIMEOUT,
+        max_retries=1,
     )
 
 
