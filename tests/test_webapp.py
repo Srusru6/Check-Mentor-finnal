@@ -1,5 +1,6 @@
 """Web 服务（FastAPI）路由、鉴权与异步任务测试；不调用真实模型。"""
 import json
+import re
 import threading
 import time
 from pathlib import Path
@@ -137,6 +138,13 @@ def test_index_health_and_empty_teacher_list(tmp_path):
         assert "<script src=" not in index.text
         assert "导师主页与学术画像" in index.text
         assert 'id="home-grid"' in index.text
+        assert "activeApproval" in index.text
+        assert "data-approval" in index.text
+        assert "timeZone: 'Asia/Shanghai'" in index.text
+        assert 'id="home-map-panel"' in index.text
+        assert 'id="home-starmap-canvas"' in index.text
+        assert 'id="home-view-toggle"' in index.text
+        assert "北京大学物理学院 · 导师星图" in index.text
         assert "重建全部主页" in index.text
         assert 'id="upload-form"' not in index.text
         assert 'id="queue-body"' not in index.text
@@ -467,6 +475,16 @@ def test_report_editor_and_version_history(tmp_path):
         assert "保存新版本" in page.text
         assert "AI 协同修改" in page.text
         assert "下载 Skill" in page.text
+        assert "滚动同步" in page.text
+        assert "data-src-start" in page.text
+
+        preview = client.post(
+            "/api/reports/编辑老师/preview",
+            json={"content": "# 标题\n\n正文段落。\n"},
+        )
+        assert preview.status_code == 200
+        assert 'data-src-start="0"' in preview.json()["html"]
+        assert 'data-src-start="2"' in preview.json()["html"]
 
         versions = client.get("/api/reports/编辑老师/versions").json()
         assert versions["latest_version"] == 1
@@ -995,3 +1013,172 @@ def test_batch_upload_respects_file_count_limit(tmp_path, monkeypatch):
         )
         assert response.status_code == 400
         assert "最多 2 个文件" in response.json()["detail"]
+
+
+def test_markdown_source_map_marks_blocks_and_moves_footnotes():
+    text = (
+        "# 标题\n\n"
+        "正文段落。\n\n"
+        "> 一段引用。\n\n"
+        "- 条目一\n"
+        "- 条目二\n\n"
+        "## 参考文献\n\n"
+        "[^1]: 脚注内容。\n\n"
+        "---\n\n"
+        "## 附录\n\n"
+        "附录正文。\n"
+    )
+    blocks = webapp._markdown_source_blocks(text)
+    assert [(block["kind"], block["start"]) for block in blocks] == [
+        ("heading", 0),
+        ("paragraph", 2),
+        ("blockquote", 4),
+        ("list", 6),
+        ("heading", 9),
+        ("footnote", 11),
+        ("hr", 13),
+        ("heading", 15),
+        ("paragraph", 17),
+    ]
+
+    html = webapp._markdown_preview_html(text)
+    assert re.search(
+        r'<h1(?=[^>]*data-src-start="0")(?=[^>]*data-src-end="0")[^>]*>',
+        html,
+    )
+    assert re.search(r'<blockquote[^>]*data-src-start="4"', html)
+    assert 'data-src-start="6"' in html and 'data-src-end="7"' in html
+    assert html.index('data-src-start="11"') < html.index("<hr")
+    assert 'data-src-nested="1"' in html
+
+
+def test_admin_activity_page_shows_changes_usage_and_luna(tmp_path, monkeypatch):
+    monkeypatch.setenv("CHECK_MENTOR_AI_EDIT_MONTHLY_QUOTA", "5")
+    _seed_snapshot(tmp_path, "编辑老师")
+    app = webapp.create_app(tmp_path)
+    cfg = app.state.settings
+    cfg.auth.create_user("editor", "correct horse battery staple", role="user", can_edit=True)
+    cfg.versions.save(
+        "编辑老师",
+        "# 报告\n\n## 研究方向\n\n人工修改后的正文。\n",
+        author="editor",
+        message="人工补充研究方向",
+    )
+    cfg.ai_usage.record(
+        "editor",
+        teacher="编辑老师",
+        model="openai/gpt-6-luna",
+        total_tokens=321,
+        duration_ms=1200,
+    )
+
+    with TestClient(app) as client:
+        page = client.get("/admin/activity")
+        assert page.status_code == 200
+        assert "使用审计" in page.text
+        assert "用户提交与 AI 额度" in page.text
+        assert "editor" in page.text
+        assert "人工补充研究方向" in page.text
+        assert "openai/gpt-6-luna" in page.text
+        assert "已确认是 Luna" in page.text
+        assert "1</b> / 5" in page.text
+
+
+def test_ai_edit_uses_luna_and_enforces_monthly_quota(tmp_path, monkeypatch):
+    _seed_snapshot(tmp_path, "编辑老师")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("LLM_MODEL_FRONT", "openai/gpt-6-luna")
+    monkeypatch.setenv("CHECK_MENTOR_AI_EDIT_MONTHLY_QUOTA", "1")
+
+    class FakeResult:
+        content = "# 报告\n\n## 研究方向\n\nAI 修改后的正文。\n"
+        response_metadata = {
+            "model_name": "openai/gpt-6-luna",
+            "token_usage": {
+                "prompt_tokens": 120,
+                "completion_tokens": 80,
+                "total_tokens": 200,
+            },
+        }
+
+    class FakeLLM:
+        def invoke(self, _messages):
+            return FakeResult()
+
+    monkeypatch.setattr("core.llm.create_front_llm", lambda: FakeLLM())
+    app = webapp.create_app(tmp_path)
+    content = "# 报告\n\n## 研究方向\n\n原始正文。\n"
+
+    with TestClient(app) as client:
+        first = client.post(
+            "/api/reports/编辑老师/ai-edit",
+            json={"content": content, "instruction": "压缩研究方向"},
+        )
+        assert first.status_code == 200
+        payload = first.json()
+        assert payload["model"] == "openai/gpt-6-luna"
+        assert payload["usage"]["used"] == 1
+        assert payload["usage"]["quota"] == 1
+        assert payload["usage"]["remaining"] == 0
+        assert "AI 修改后的正文" in payload["content"]
+
+        usage = app.state.settings.ai_usage.list_recent(5)
+        assert len(usage) == 1
+        assert usage[0]["model"] == "openai/gpt-6-luna"
+        assert usage[0]["total_tokens"] == 200
+        assert usage[0]["status"] == "success"
+
+        second = client.post(
+            "/api/reports/编辑老师/ai-edit",
+            json={"content": content, "instruction": "再改一次"},
+        )
+        assert second.status_code == 429
+        assert "额度已用完" in second.json()["detail"]
+
+
+def test_china_timezone_is_used_in_page_javascript():
+    from core.time_display import format_china_time
+
+    assert format_china_time("2026-12-04T06:20:19+00:00") == "2026-12-04 14:20"
+    assert format_china_time("2026-12-04 06:20") == "2026-12-04 14:20"
+    assert format_china_time("") == "—"
+
+
+def test_brand_assets_and_favicon_are_available(tmp_path):
+    app = webapp.create_app(tmp_path)
+    with TestClient(app) as client:
+        index = client.get("/")
+        assert index.status_code == 200
+        assert 'src="/assets/logo-mark.svg"' in index.text
+        assert 'href="/favicon.svg"' in index.text
+        assert 'href="/site.webmanifest"' in index.text
+
+        favicon = client.get("/favicon.ico")
+        assert favicon.status_code == 200
+        assert favicon.headers["content-type"].startswith("image/")
+        svg = client.get("/favicon.svg")
+        assert svg.status_code == 200
+        assert svg.headers["content-type"].startswith("image/svg")
+
+        mark = client.get("/assets/logo-mark.svg")
+        assert mark.status_code == 200
+        assert mark.text.lstrip().startswith("<svg")
+        banner = client.get("/assets/logo-banner.png")
+        assert banner.status_code == 200
+        assert banner.headers["content-type"] == "image/png"
+
+
+
+def test_public_branding_is_accessible_without_login(tmp_path, monkeypatch):
+    monkeypatch.setenv("CHECK_MENTOR_AUTH_MODE", "session")
+    monkeypatch.setenv("CHECK_MENTOR_SECURE_COOKIES", "0")
+    monkeypatch.delenv("CHECK_MENTOR_API_TOKEN", raising=False)
+    monkeypatch.delenv("CHECK_MENTOR_REVIEWER_PASSWORD", raising=False)
+    app = webapp.create_app(tmp_path)
+    with TestClient(app) as client:
+        login = client.get("/login")
+        assert login.status_code == 200
+        assert 'src="/assets/logo-mark.svg"' in login.text
+        assert 'href="/favicon.ico"' in login.text
+        assert client.get("/assets/logo-mark.svg").status_code == 200
+        assert client.get("/favicon.ico").status_code == 200

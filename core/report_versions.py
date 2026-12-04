@@ -126,6 +126,57 @@ class ReportVersionStore:
             ).fetchall()
         return [_public(row) for row in rows]
 
+    def list_all(self, limit: int = 300) -> list[dict[str, Any]]:
+        """All teachers' version metadata, newest first (admin activity view)."""
+        limit = max(1, min(2000, int(limit)))
+        with self._db() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, teacher, version, content_hash, author, message,
+                       kind, parent_version, created_at, LENGTH(content) AS chars
+                FROM report_versions
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [
+            {
+                "id": int(row["id"]),
+                "teacher": row["teacher"],
+                "version": int(row["version"]),
+                "content_hash": row["content_hash"],
+                "author": row["author"],
+                "message": row["message"],
+                "kind": row["kind"],
+                "parent_version": int(row["parent_version"] or 0),
+                "created_at": _iso(row["created_at"]),
+                "chars": int(row["chars"] or 0),
+            }
+            for row in rows
+        ]
+
+    def summary_by_author(self) -> dict[str, dict[str, Any]]:
+        """Version counts and latest activity grouped by author username."""
+        with self._db() as conn:
+            rows = conn.execute(
+                """
+                SELECT author, COUNT(*) AS versions,
+                       COUNT(DISTINCT teacher) AS teachers,
+                       MAX(created_at) AS last_at
+                FROM report_versions
+                GROUP BY author
+                """
+            ).fetchall()
+        return {
+            str(row["author"]): {
+                "versions": int(row["versions"] or 0),
+                "teachers": int(row["teachers"] or 0),
+                "last_at": _iso(row["last_at"]),
+            }
+            for row in rows
+        }
+
     def delete_for_teacher(self, teacher: str) -> int:
         """删除某位教师的全部版本；由管理员删除教师画像时调用。"""
         with self._db() as conn:

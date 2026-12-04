@@ -545,6 +545,7 @@ def test_reviewer_shared_password_restrictions_and_comments(tmp_path, monkeypatc
         assert client.get("/api/reports/张三/versions").status_code == 403
         assert client.get("/admin/users").status_code == 403
         assert client.get("/api/admin/users").status_code == 403
+        assert client.get("/admin/activity").status_code == 403
 
         # 允许下载 Markdown
         assert client.get("/report/张三/download").status_code == 200
@@ -587,6 +588,7 @@ def test_editor_account_can_open_editor_but_not_admin(tmp_path):
         assert "保存新版本" in page.text
         assert client.get("/admin/users").status_code == 403
         assert client.get("/api/admin/users").status_code == 403
+        assert client.get("/admin/activity").status_code == 403
         assert client.get("/upload").status_code == 403
         assert client.get("/api/analyze", headers={"X-CSRF-Token": ""}).status_code in (403, 405)
 

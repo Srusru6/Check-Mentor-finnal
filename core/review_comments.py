@@ -144,6 +144,25 @@ class ReviewCommentStore:
             ).fetchone()
         return int(row["n"] if row else 0)
 
+    def summary_by_actor(self) -> dict[str, dict[str, Any]]:
+        """Comment counts grouped by authenticated username (admin view)."""
+        with self._db() as conn:
+            rows = conn.execute(
+                """
+                SELECT COALESCE(NULLIF(username, ''), author) AS actor,
+                       COUNT(*) AS comments, MAX(created_at) AS last_at
+                FROM review_comments
+                GROUP BY actor
+                """
+            ).fetchall()
+        return {
+            str(row["actor"]): {
+                "comments": int(row["comments"] or 0),
+                "last_at": _iso(row["last_at"]),
+            }
+            for row in rows
+        }
+
     def delete_for_teacher(self, teacher: str) -> int:
         """删除某教师的全部审核意见；返回删除条数。"""
         with self._db() as conn:

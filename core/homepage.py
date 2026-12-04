@@ -34,6 +34,7 @@ from typing import Any, Iterable
 from urllib.parse import quote, urlsplit
 
 from . import config
+from .time_display import format_china_time
 from .prompt_config import get_messages, get_value
 from .report_writer import (
     add_teacher_honorific,
@@ -2094,7 +2095,7 @@ def _version_changes_html(
         kind = _VERSION_KIND_LABELS.get(
             str(item.get("kind") or ""), str(item.get("kind") or "编辑")
         )
-        created = str(item.get("created_at") or "").replace("T", " ")[:16]
+        created = format_china_time(item.get("created_at"))
         message = str(item.get("message") or "—").strip()
         items.append(
             '<li class="version-item">'
@@ -2150,7 +2151,7 @@ def render_homepage(
     intro = str(content.get("intro") or "")
     initial = (teacher or "?")[:1]
 
-    generated = str(payload.get("generated_at") or "")[:16].replace("T", " ")
+    generated = format_china_time(payload.get("generated_at"))
     source_label = "AI 生成" if payload.get("source") == "llm" else "规则整理"
     if english:
         source_label = "AI generated" if payload.get("source") == "llm" else "Rule-based"

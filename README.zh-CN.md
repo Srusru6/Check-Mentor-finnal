@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo-banner.png" alt="Check-Mentor · 学术开盒" width="880">
+</p>
+
 # Check-Mentor
 
 **把一组 PDF 论文，全自动变成一份学术画像报告。**
@@ -145,6 +149,7 @@ LLM_TEMPERATURE="0.3"
 | `HOMEPAGE_LLM` | 否 | `1` | 设为 `0` 时主页只使用规则回退内容（不调用模型） |
 | `HOMEPAGE_WEB` | 否 | `1` | 设为 `0` 时主页不使用公开网络证据 |
 | `CHECK_MENTOR_AUTO_HOMEPAGE` | 否 | `1` | 上传完成报告后自动生成最新版个人主页；`0` 改为手动生成 |
+| `CHECK_MENTOR_AI_EDIT_MONTHLY_QUOTA` | 否 | `100` | 每个账号每自然月（北京时间）AI 协同修改额度；`0` 表示不限 |
 | `OPENALEX_MAILTO` | 否 | — | OpenAlex polite pool 联系邮箱 |
 | `OPENALEX_API_KEY` | 否 | — | 可选的 OpenAlex API Key（更高配额） |
 | `TAVILY_API_KEY` | 否 | — | 可选的通用网页搜索服务 |
@@ -252,7 +257,10 @@ python main.py homepage --all --refresh
 主页即可同步。没有可用模型时会基于同一批原始材料进行确定性回退；
 `--no-ai` 强制使用回退内容，`--no-include-web` 关闭公开网络信息，
 `--refresh` 忽略缓存重新生成。Web 界面在 `/home/<teacher>` 提供主页；
-首页画廊按院系浏览，上传与审核分别位于 `/upload` 和 `/review`。新上传任务
+首页采用全屏沉浸式 Canvas“导师星图”：以北京大学物理学院为总中心、各系所为分中心，
+水面般的网状结构缓慢起伏，教师名字作为星点；鼠标移入会形成科幻透镜并放大附近标签、
+扰动网格，支持滚轮缩放、拖拽平移、单击选择并聚焦、双击进入主页；同时保留全屏卡片
+视图与通过状态筛选。上传与审核分别位于 `/upload` 和 `/review`。新上传任务
 在报告完成后会自动生成最新版主页（`CHECK_MENTOR_AUTO_HOMEPAGE=0` 可关闭），
 也可在审核页手动点击“生成主页 / 重建主页”。
 
@@ -402,9 +410,10 @@ python main.py pdf --input "raw_data" --all
 
 - 管理员在 `/admin/users` 创建多个**审核编辑**账号。每个账号独立登录；管理员可禁用、重置密码或删除账号。也可用 CLI：`python -m core.auth add-user <用户名> --editor`。
 - `/review/<teacher>` 现在是**阅读模式**：只能查看现有报告与提交对比、发表审核意见，不能直接生成、修改或覆盖报告；修改统一在 `/report/<teacher>/edit` 进行。
-- 审核编辑和管理员可从阅读页进入 `/report/<teacher>/edit`，用 Markdown 工具栏和实时预览直接修改报告；保存时作者由会话强制写入，不接受客户端伪造。
+- 审核编辑和管理员可从阅读页进入 `/report/<teacher>/edit`，用 Markdown 工具栏和实时预览直接修改报告；保存时作者由会话强制写入，不接受客户端伪造。源码与预览滚动同步：点击预览块会选中对应源码行，移动源码光标则会高亮并滚动到对应预览块。
 - 每次保存都会在 `/report/<teacher>/versions` 留下新版本；支持查看、对比和恢复旧版本，恢复也会生成新版本，旧历史永不删除。
-- 编辑器右侧是常驻的“AI 协同修改”对话栏：把当前报告与教师的 Skill 材料（提交说明、论文摘录、分析日志、发表记录）一起交给模型，支持多轮修改要求，生成完整修改稿和差异；采用后再由人工保存为版本。
+- 编辑器右侧是常驻的“AI 协同修改”对话栏：把当前报告与教师的 Skill 材料（提交说明、论文摘录、分析日志、发表记录）一起交给模型，支持多轮修改要求，生成完整修改稿和差异；采用后再由人工保存为版本。人工协同修改固定使用 `LLM_MODEL_FRONT`（生产环境为高性价比 Luna 模型），不占用最终报告模型；每次调用的模型、耗时与 Tokens 都会按账号记录。
+- 管理员可在 `/admin/activity` 统一查看各账号提交的报告修改、审核意见、本月 AI 协同修改额度，以及每次调用的模型、耗时、Tokens 和错误。主页画廊支持“全部 / 已通过 / 未通过”筛选。所有界面时间均为北京时间（`Asia/Shanghai`）。
 - `/api/teachers/<teacher>/skill` 可下载该教师的 Skill ZIP：包含 `SKILL.md`、提交原文、报告、论文 Markdown、分析日志、发表记录和 `manifest.json`，便于后续 Agent 使用或二次开发。
 
 ### 提示词与输出语言
@@ -636,6 +645,7 @@ python server.py
 | `GET /report/{teacher}/download` | 下载 Markdown 原文 |
 | `GET /api/teachers/{teacher}/skill` | 下载教师 Skill ZIP |
 | `GET /admin/users` | 管理员：审核账号管理 |
+| `GET /admin/activity` | 管理员：账号提交更改、AI 额度与调用明细 |
 | `GET/POST /api/reports/{teacher}/versions` | 版本列表 / 保存新版本（强制署名） |
 | `POST /api/reports/{teacher}/ai-edit` | 使用教师 Skill 上下文进行 AI 协同修改 |
 
@@ -856,6 +866,14 @@ python -m pytest -q
 - 请在 TLS 反向代理后运行，设置 `CHECK_MENTOR_REQUIRE_HTTPS=1`，并将
   `FORWARDED_ALLOW_IPS` 限定为代理地址；不要把应用进程直接暴露到公网。
 - 发布前建议自查：`git grep -nE "(sk-|AIza)[A-Za-z0-9_-]{16,}"`。
+
+## 品牌资源
+
+- `assets/logo-mark.svg`：主标志（同时作为网站 favicon）。
+- `assets/logo-banner.svg` / `.png`：README 使用的横向品牌组合。
+- `assets/logo-512.png`：可作为 GitHub 仓库头像。
+- `.github/social-preview.png`：GitHub 社交预览图（1280×640），可在仓库设置中上传。
+- `assets/site.webmanifest` 与各尺寸 PNG 用于 PWA / 主屏幕图标。
 
 ## 许可证
 

@@ -37,6 +37,7 @@ import re
 import secrets
 import shutil
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -62,6 +63,7 @@ from .auth import (
     AuthPolicy,
     AuthStore,
 )
+from .ai_usage import AIUsageStore, month_start_epoch
 from .auto_report import regenerate_report, run_pdf_report
 from .dashboard import build_dashboard
 from .homepage import (
@@ -84,6 +86,7 @@ from .teacher_departments import (
     resolve_teacher_department,
 )
 from .teacher_status import TeacherStatusStore
+from .time_display import CHINA_TZ, format_china_time
 
 logger = logging.getLogger("check_mentor.web")
 
@@ -192,7 +195,21 @@ def _supplied_token(request: Request) -> str:
 
 
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
-_PUBLIC_PATHS = frozenset({"/healthz", "/login", "/favicon.ico"})
+_PUBLIC_PATHS = frozenset({
+    "/healthz", "/login", "/favicon.ico", "/favicon.svg",
+    "/apple-touch-icon.png", "/site.webmanifest",
+})
+_PUBLIC_ASSETS = frozenset({
+    "logo.svg", "logo-mark.svg", "logo-banner.svg", "logo-banner.png",
+    "logo-16.png", "logo-32.png", "logo-48.png", "logo-192.png",
+    "logo-512.png", "favicon.svg", "favicon.ico",
+    "apple-touch-icon.png", "site.webmanifest", "social-preview.png",
+})
+_ASSETS_DIR = REPO_ROOT / "assets"
+
+
+def _is_public_path(path: str) -> bool:
+    return path in _PUBLIC_PATHS or path.startswith("/assets/")
 
 
 def _set_cookie(
@@ -415,6 +432,8 @@ class Settings:
     changes: ReviewChangeStore
     versions: ReportVersionStore
     teacher_status: TeacherStatusStore
+    ai_usage: AIUsageStore
+    ai_edit_monthly_quota: int = 100
     reviewer_enabled: bool = False
     reviewer_username: str = "reviewer"
 
@@ -445,7 +464,7 @@ def _forbidden(detail: str = "请求被拒绝") -> JSONResponse:
 
 def _gate_token(request: Request) -> Response | None:
     """旧的静态 Token 模式：失败关闭（未配置 Token 时拒绝全部受保护路由）。"""
-    if request.url.path in _PUBLIC_PATHS:
+    if _is_public_path(request.url.path):
         return None
     expected = os.getenv("CHECK_MENTOR_API_TOKEN", "").strip()
     if not expected:
@@ -468,7 +487,7 @@ def _gate_token(request: Request) -> Response | None:
 
 def _gate_session(settings: Settings, request: Request) -> Response | None:
     path = request.url.path
-    if path in _PUBLIC_PATHS:
+    if _is_public_path(path):
         return None
 
     # 可选的机器调用：仅 /api/*，且必须显式开启 CHECK_MENTOR_ALLOW_API_TOKEN
@@ -1378,8 +1397,8 @@ a:hover{text-decoration:underline}
   display:flex;align-items:center;gap:20px;flex-wrap:wrap}
 .brand{display:flex;align-items:center;gap:10px;color:var(--ink)}
 .brand:hover{text-decoration:none}
-.brand-mark{width:36px;height:36px;border-radius:9px;display:grid;place-items:center;
-  background:var(--accent);color:#fff;font-family:var(--serif);font-size:15px;letter-spacing:.04em}
+.brand-mark{width:38px;height:38px;border-radius:10px;display:block;object-fit:cover;
+  background:#071523;box-shadow:0 3px 12px rgba(7,21,35,.2)}
 .brand-text b{display:block;font-size:15px;line-height:1.2;letter-spacing:.01em}
 .brand-text small{display:block;color:var(--muted);font-size:11.5px;line-height:1.35}
 .main-nav{display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin-left:auto}
@@ -1417,6 +1436,20 @@ a:hover{text-decoration:underline}
   padding:22px;box-shadow:var(--shadow)}
 .card h2{margin:0 0 4px;font-family:var(--serif);font-size:20px;font-weight:600}
 .card .sub{color:var(--muted);font-size:13px;margin-bottom:16px}
+.admin-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:12px;margin-bottom:18px}
+.admin-stat{padding:15px 17px;background:#fff;border:1px solid var(--line);border-radius:12px}
+.admin-stat .label{font-size:11px;letter-spacing:.07em;text-transform:uppercase;color:var(--muted);font-weight:800}
+.admin-stat .value{font-size:25px;font-weight:800;line-height:1.25;margin-top:3px}
+.admin-stat .sub{font-size:11.5px;color:var(--muted);margin-top:2px}
+.quota-cell{min-width:120px}
+.quota-bar{height:5px;border-radius:999px;background:#edf1f7;overflow:hidden;margin-top:5px}
+.quota-bar i{display:block;height:100%;border-radius:999px;background:var(--accent)}
+.quota-bar i.warn{background:#b7791f}
+.quota-bar i.full{background:var(--danger)}
+.model-pill{display:inline-block;padding:2px 7px;border-radius:999px;background:#eef3f9;
+  border:1px solid #d6e2ee;color:var(--accent);font-size:11px;font-weight:600;white-space:nowrap}
+.audit-note{padding:12px 14px;border-radius:10px;background:#f7faff;border:1px solid #dce7f5;
+  color:#33445c;font-size:12.5px;line-height:1.65;margin-bottom:16px}
 .upload-grid{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,.85fr);
   gap:18px;align-items:start;margin-bottom:8px}
 .info-stack{display:grid;gap:0}
@@ -1509,6 +1542,12 @@ tbody tr:last-child td{border-bottom:0}
 .home-stat b{display:block;font-family:var(--serif);font-size:26px;font-weight:600;
   color:var(--ink);line-height:1.2;margin-bottom:2px}
 .home-tools{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
+.home-view-toggle{display:inline-flex;gap:2px;padding:3px;border:1px solid var(--line);
+  border-radius:9px;background:#eef2f7}
+.home-view-toggle button{border:0;background:transparent;color:var(--muted);font:inherit;
+  font-size:12.5px;font-weight:600;padding:7px 13px;border-radius:7px;cursor:pointer}
+.home-view-toggle button[aria-pressed="true"]{background:#fff;color:var(--accent);
+  box-shadow:0 1px 3px rgba(16,24,40,.12)}
 .home-search{position:relative;display:flex;flex:1;min-width:220px;max-width:440px}
 .home-search svg{position:absolute;left:13px;top:50%;width:15px;height:15px;
   transform:translateY(-50%);stroke:var(--muted);fill:none;stroke-width:1.6;
@@ -1516,7 +1555,8 @@ tbody tr:last-child td{border-bottom:0}
 .home-search:focus-within svg{stroke:var(--accent)}
 .home-search input{width:100%;padding-left:38px;padding-right:14px;border:1px solid var(--line);
   border-radius:9px;height:40px;background:#fff}
-.home-filters{display:flex;gap:7px;flex-wrap:wrap;margin-bottom:16px}
+.home-filters{display:flex;gap:7px;flex-wrap:wrap;align-items:center;margin-bottom:16px}
+.home-filter-divider{width:1px;height:26px;background:var(--line);margin:0 3px;align-self:center}
 .home-chip{--chip:var(--accent);display:inline-flex;align-items:center;gap:7px;
   border:1px solid var(--line);border-radius:999px;padding:6px 12px;background:#fff;
   color:var(--muted);font:inherit;font-size:12px;font-weight:600;cursor:pointer;
@@ -1569,6 +1609,126 @@ tbody tr:last-child td{border-bottom:0}
 .home-empty{grid-column:1/-1;background:#fff;border:1px dashed #cbd5e1;
   border-radius:12px;padding:34px;text-align:center;color:var(--muted)}
 
+/* 导师星图 */
+.home-map-panel{position:relative;margin-bottom:22px;border:1px solid #162b44;border-radius:16px;
+  overflow:hidden;background:linear-gradient(155deg,#071321 0%,#0a1c31 52%,#06101d 100%);
+  box-shadow:0 18px 50px rgba(10,26,47,.18);color:#dce9fb}
+.home-map-panel[hidden],.home-grid[hidden]{display:none!important}
+.starmap-head{display:flex;justify-content:space-between;align-items:flex-start;gap:14px;
+  flex-wrap:wrap;padding:16px 20px;border-bottom:1px solid rgba(126,165,211,.16);
+  background:linear-gradient(180deg,rgba(255,255,255,.035),rgba(255,255,255,0))}
+.starmap-head h3{margin:0;font-family:var(--serif);font-size:21px;font-weight:600;
+  letter-spacing:.02em;color:#f5f9ff}
+.starmap-head p{margin:4px 0 0;color:#8fa8c5;font-size:12px}
+.starmap-tools{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.starmap-zoom-label{font-size:11px;color:#8fa8c5;min-width:42px;text-align:right;
+  font-variant-numeric:tabular-nums}
+.starmap-btn{border:1px solid rgba(142,180,225,.24);background:rgba(255,255,255,.045);
+  color:#dce9fb;border-radius:7px;padding:6px 10px;font:inherit;font-size:12px;
+  cursor:pointer;min-width:30px}
+.starmap-btn:hover{background:rgba(126,179,234,.16);border-color:rgba(142,195,245,.5)}
+.starmap-stage{position:relative;height:min(68vh,690px);min-height:520px;overflow:hidden;
+  background:
+    radial-gradient(circle at 50% 46%,rgba(45,96,151,.24),transparent 42%),
+    radial-gradient(circle at 20% 15%,rgba(52,120,168,.14),transparent 32%),
+    radial-gradient(circle at 82% 78%,rgba(115,82,157,.12),transparent 34%),
+    #06111f;
+  user-select:none;touch-action:none}
+#home-starmap-canvas{position:absolute;inset:0;display:block;width:100%;height:100%;
+  z-index:1;cursor:crosshair;touch-action:none}
+#home-starmap-canvas.is-dragging{cursor:grabbing}
+#home-starmap-canvas.is-hovering{cursor:pointer}
+.starmap-bgstar{fill:#d9e9ff;opacity:.38}
+.starmap-orbit{fill:none;stroke:#6f9cc9;stroke-width:1;opacity:.12}
+.starmap-orbit.inner{stroke-dasharray:2 9;opacity:.2}
+.starmap-edge{fill:none;stroke-linecap:round;transition:opacity .18s ease,stroke-opacity .18s ease}
+.starmap-edge.root-edge{stroke-dasharray:5 7;animation:starmap-dash 24s linear infinite}
+.starmap-edge.teacher-edge{opacity:.52}
+.starmap-node{cursor:pointer;transition:opacity .2s ease}
+.starmap-node .node-halo{transition:opacity .2s ease,r .2s ease}
+.starmap-node .node-label{font-family:var(--sans);font-size:12.5px;font-weight:600;
+  fill:#dbe9ff;stroke:#06111f;stroke-width:3.2px;paint-order:stroke;letter-spacing:.01em;
+  transition:fill .15s ease}
+.starmap-node.is-approved .node-label{fill:#ffe6a8}
+.starmap-node .node-star{transition:fill .15s ease,transform .2s ease;
+  transform-box:fill-box;transform-origin:center}
+.starmap-node:hover .node-halo,.starmap-node:focus .node-halo{opacity:.82!important}
+.starmap-node:hover .node-label,.starmap-node:focus .node-label{fill:#fff}
+.starmap-node:hover .node-star{transform:scale(1.18)}
+.starmap-node:focus{outline:none}
+.starmap-node.is-selected .node-halo{opacity:1!important}
+.starmap-node.is-selected .node-label{fill:#fff;font-weight:800}
+.starmap-node.is-selected .node-star{transform:scale(1.23)}
+.starmap-node.is-filtered{opacity:.13;pointer-events:none}
+.starmap-edge.is-filtered{opacity:.035!important}
+.starmap-edge.is-hot{opacity:.92!important;stroke-width:1.5}
+.starmap-node.is-hovered .node-label{fill:#fff}
+.starmap-root-title{font-family:var(--serif);fill:#fff7dc;font-size:16px;font-weight:700;
+  paint-order:stroke;stroke:#071321;stroke-width:3px;pointer-events:none}
+.starmap-root-sub{font-family:var(--sans);fill:#c8d9ed;font-size:8px;letter-spacing:.16em;
+  pointer-events:none}
+.starmap-dept-label{font-family:var(--sans);fill:#dce9fb;font-size:13px;font-weight:700;
+  paint-order:stroke;stroke:#06111f;stroke-width:3px;pointer-events:none}
+.starmap-dept-count{font-family:var(--sans);fill:#f7fbff;font-size:10px;font-weight:800;
+  pointer-events:none;paint-order:stroke;stroke:#06111f;stroke-width:1.8px}
+.starmap-detail{position:absolute;top:16px;right:16px;width:min(318px,calc(100% - 32px));
+  max-height:calc(100% - 32px);overflow:auto;padding:15px 16px;border:1px solid rgba(135,181,230,.32);
+  border-radius:14px;background:rgba(6,18,32,.94);color:#e8f1ff;
+  box-shadow:0 16px 46px rgba(0,0,0,.35);backdrop-filter:blur(14px);z-index:4}
+.starmap-detail[hidden]{display:none}
+.starmap-detail h4{margin:0 0 3px;font-family:var(--serif);font-size:19px;color:#fff7dc}
+.starmap-detail .starmap-detail-sub{color:#9fb7d3;font-size:11.5px;line-height:1.55}
+.starmap-detail .starmap-detail-tags{display:flex;gap:5px;flex-wrap:wrap;margin:10px 0}
+.starmap-detail .starmap-tag{font-size:10.5px;padding:2px 7px;border-radius:5px;
+  color:#bcd5f1;background:rgba(120,170,225,.13);border:1px solid rgba(130,180,235,.18)}
+.starmap-detail .starmap-detail-actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:12px}
+.starmap-detail .btn{font-size:11.5px;padding:6px 10px;text-decoration:none}
+.starmap-detail .btn.ghost{background:rgba(255,255,255,.04);border-color:rgba(160,200,240,.32);color:#dbe9ff}
+.starmap-detail .btn.ghost:hover{background:rgba(120,180,240,.16);text-decoration:none}
+.starmap-detail .starmap-close{position:absolute;top:9px;right:10px;border:0;background:transparent;
+  color:#8fa8c5;font-size:18px;line-height:1;cursor:pointer;padding:3px}
+.starmap-detail .starmap-close:hover{color:#fff}
+.starmap-detail .starmap-status{display:inline-block;margin-top:7px;padding:2px 8px;
+  border-radius:999px;font-size:10.5px;font-weight:700}
+.starmap-detail .starmap-status.ok{background:rgba(245,199,92,.16);color:#ffe6a8;border:1px solid rgba(245,199,92,.28)}
+.starmap-detail .starmap-status.no{background:rgba(127,179,234,.12);color:#bcd5f1;border:1px solid rgba(127,179,234,.22)}
+.starmap-detail .starmap-dept-list{display:flex;flex-direction:column;gap:4px;margin-top:10px}
+.starmap-dept-link{border:1px solid rgba(135,181,230,.16);background:rgba(255,255,255,.035);
+  color:#dbe9ff;border-radius:6px;padding:5px 8px;text-align:left;font:inherit;font-size:11.5px;
+  cursor:pointer;display:flex;justify-content:space-between;gap:8px}
+.starmap-dept-link:hover{background:rgba(120,180,240,.14)}
+.starmap-tooltip{position:absolute;z-index:5;pointer-events:none;transform:translate(-50%,calc(-100% - 14px));
+  padding:6px 9px;border:1px solid rgba(135,181,230,.26);border-radius:7px;
+  background:rgba(6,18,32,.95);color:#e8f1ff;font-size:11.5px;line-height:1.45;
+  box-shadow:0 8px 24px rgba(0,0,0,.3);white-space:nowrap}
+.starmap-tooltip[hidden]{display:none}
+.starmap-tooltip b{color:#fff7dc}
+.starmap-tooltip .muted{color:#9fb7d3;font-size:10.5px;display:block}
+.starmap-loading{position:absolute;inset:0;display:grid;place-items:center;color:#9fb7d3;
+  background:rgba(6,17,31,.8);font-size:13px;z-index:3}
+.starmap-loading[hidden],.starmap-empty[hidden]{display:none}
+.starmap-empty{position:absolute;inset:0;display:grid;place-items:center;color:#c5d7eb;
+  background:rgba(6,17,31,.72);font-size:13.5px;z-index:3}
+.starmap-legend{display:flex;gap:15px;align-items:center;flex-wrap:wrap;padding:10px 20px;
+  border-top:1px solid rgba(126,165,211,.14);color:#8fa8c5;font-size:11px}
+.starmap-legend span{display:inline-flex;align-items:center;gap:6px}
+.starmap-legend i{width:7px;height:7px;border-radius:50%;display:inline-block}
+.legend-approved{background:#ffd166;box-shadow:0 0 8px rgba(255,209,102,.8)}
+.legend-pending{background:#7fb3ea;box-shadow:0 0 7px rgba(127,179,234,.55)}
+@keyframes starmap-dash{to{stroke-dashoffset:-220}}
+@keyframes starmap-twinkle{0%,100%{opacity:.25}50%{opacity:.68}}
+.starmap-bgstar.twinkle{animation:starmap-twinkle 4.5s ease-in-out infinite}
+@media(prefers-reduced-motion:reduce){
+  .starmap-edge.root-edge,.starmap-bgstar.twinkle{animation:none}
+  .starmap-node,.starmap-node .node-label,.starmap-node .node-star{transition:none}
+}
+@media(max-width:720px){
+  .starmap-head{padding:13px 14px}
+  .starmap-head h3{font-size:18px}
+  .starmap-stage{height:62vh;min-height:450px}
+  .starmap-detail{left:12px;right:12px;top:auto;bottom:12px;width:auto;max-height:46%}
+}
+
 .diff{border:1px solid var(--line);border-radius:9px;background:#fff;overflow:auto;
   max-height:62vh;font:12px/1.6 ui-monospace,"SFMono-Regular",Consolas,monospace}
 .diff-line{padding:2px 10px;white-space:pre-wrap;word-break:break-word}
@@ -1613,6 +1773,185 @@ body[data-reviewer="1"] .admin-only{display:none!important}
   .home-stat{padding:12px 14px}
   .home-stat b{font-size:22px}
 }
+
+
+/* --------------------------------------------------------------------------
+   Full-screen immersive gallery (landing page)
+   -------------------------------------------------------------------------- */
+body[data-page="gallery"]{height:100vh;overflow:hidden;background:#050d18}
+body[data-page="gallery"] .topbar{position:fixed;inset:0 0 auto;z-index:120;
+  background:linear-gradient(180deg,rgba(3,10,20,.9) 0%,rgba(3,10,20,.5) 62%,transparent 100%);
+  border-bottom:0;backdrop-filter:blur(14px)}
+body[data-page="gallery"] .topbar-inner{max-width:none;padding:15px clamp(18px,3vw,36px)}
+body[data-page="gallery"] .brand{color:#f3f8ff}
+body[data-page="gallery"] .brand-text small{color:#8ba5c1}
+body[data-page="gallery"] .brand-mark{background:transparent;
+  box-shadow:0 0 24px rgba(226,184,82,.3)}
+body[data-page="gallery"] .main-nav a{color:#a8bfd8}
+body[data-page="gallery"] .main-nav a:hover{background:rgba(125,178,234,.13);color:#fff}
+body[data-page="gallery"] .main-nav a.active{background:rgba(255,255,255,.1);color:#fff}
+body[data-page="gallery"] .account{color:#91abc7;border-left-color:rgba(138,177,219,.22)}
+body[data-page="gallery"] .account b{color:#eef5ff}
+body[data-page="gallery"] .account a{color:#c8dcf0}
+body[data-page="gallery"] .topbar .btn.ghost{background:rgba(255,255,255,.055);
+  border-color:rgba(150,190,235,.24);color:#dce9fb}
+body[data-page="gallery"] .topbar .btn.ghost:hover{background:rgba(126,179,234,.16);border-color:rgba(160,200,240,.5)}
+body[data-page="gallery"] .page-head,body[data-page="gallery"] .site-foot{display:none!important}
+body[data-page="gallery"] .main{max-width:none;margin:0;padding:0;height:100vh;overflow:hidden;background:#06111f}
+body[data-page="gallery"] .home-panel{position:relative;height:100vh;width:100%;padding:0;margin:0}
+
+/* map layer fills the viewport */
+body[data-page="gallery"] .home-map-panel{position:absolute;inset:0;margin:0;border:0;
+  border-radius:0;box-shadow:none;background:linear-gradient(155deg,#071321 0%,#0a1c31 52%,#06101d 100%)}
+body[data-page="gallery"] .starmap-stage{position:absolute;inset:0;height:auto;min-height:0}
+body[data-page="gallery"] .starmap-stage::after{content:"";position:absolute;inset:0;
+  pointer-events:none;z-index:2;
+  background:radial-gradient(ellipse at 50% 48%,transparent 34%,rgba(3,9,17,.18) 68%,rgba(2,7,13,.58) 100%)}
+body[data-page="gallery"] #home-starmap-canvas{z-index:1}
+body[data-page="gallery"] .starmap-detail,
+body[data-page="gallery"] .starmap-tooltip,
+body[data-page="gallery"] .starmap-loading,
+body[data-page="gallery"] .starmap-empty{z-index:6}
+body[data-page="gallery"] .starmap-tooltip{z-index:9}
+
+/* floating title and controls */
+body[data-page="gallery"] .starmap-head{position:absolute;top:var(--gallery-title-top,88px);left:clamp(20px,3vw,42px);
+  right:clamp(20px,3vw,42px);z-index:8;display:flex;align-items:flex-start;
+  justify-content:space-between;gap:20px;padding:0;border:0;background:none;
+  pointer-events:none}
+body[data-page="gallery"] .starmap-head > div:first-child{pointer-events:auto;max-width:680px}
+body[data-page="gallery"] .starmap-head h3{font-family:var(--serif);font-size:clamp(26px,3.1vw,42px);
+  font-weight:600;letter-spacing:.055em;line-height:1.24;color:#fff8e8;
+  text-shadow:0 2px 26px rgba(0,0,0,.55),0 0 38px rgba(222,184,101,.14)}
+body[data-page="gallery"] .starmap-head h3::before{content:"PEKING UNIVERSITY · SCHOOL OF PHYSICS";
+  display:block;margin-bottom:9px;font-family:var(--sans);font-size:10px;font-weight:700;
+  letter-spacing:.28em;color:#c4a35b;text-shadow:none}
+body[data-page="gallery"] .starmap-head p{max-width:560px;margin-top:8px;color:#93abc5;
+  font-size:12.5px;line-height:1.7;letter-spacing:.03em;text-shadow:0 1px 14px rgba(0,0,0,.5)}
+body[data-page="gallery"] .starmap-tools{pointer-events:auto;display:flex;align-items:center;
+  gap:7px;padding:7px 9px;border:1px solid rgba(143,183,226,.2);border-radius:11px;
+  background:rgba(7,20,35,.56);backdrop-filter:blur(16px);box-shadow:0 10px 32px rgba(0,0,0,.18)}
+body[data-page="gallery"] .starmap-zoom-label{color:#9eb6cf}
+body[data-page="gallery"] .starmap-btn{background:rgba(255,255,255,.045);
+  border-color:rgba(150,190,232,.22);color:#e2edfb}
+body[data-page="gallery"] .starmap-btn:hover{background:rgba(126,179,234,.18);border-color:rgba(160,200,240,.5)}
+
+/* compact floating statistics and status */
+body[data-page="gallery"] .home-head{position:absolute;top:var(--gallery-hint-top,267px);left:clamp(20px,3vw,42px);
+  z-index:8;margin:0;padding:0;display:block;pointer-events:none}
+body[data-page="gallery"] .home-head > div{display:none}
+body[data-page="gallery"] .home-head #home-hint{display:block;color:#849db8;font-size:11px;
+  letter-spacing:.06em;text-shadow:0 1px 12px rgba(0,0,0,.65)}
+body[data-page="gallery"] .home-stats{position:absolute;top:var(--gallery-stats-top,205px);left:clamp(20px,3vw,42px);
+  z-index:8;display:flex;align-items:stretch;gap:0;width:auto;max-width:calc(100vw - 40px);
+  padding:8px 4px;border:1px solid rgba(135,176,220,.18);border-radius:12px;
+  background:rgba(7,20,35,.5);backdrop-filter:blur(16px);box-shadow:0 12px 36px rgba(0,0,0,.18)}
+body[data-page="gallery"] .home-stat{padding:1px 16px;border-right:1px solid rgba(135,176,220,.14);
+  color:#8ea8c3;font-size:10.5px;letter-spacing:.04em;background:none;border-bottom:0}
+body[data-page="gallery"] .home-stat:last-child{border-right:0}
+body[data-page="gallery"] .home-stat b{display:inline;margin:0 5px 0 0;font-family:var(--serif);
+  font-size:20px;font-weight:600;color:#f3e5bd;line-height:1;letter-spacing:0}
+body[data-page="gallery"] .home-tools{position:fixed;left:clamp(18px,3vw,42px);bottom:24px;
+  z-index:90;width:auto;max-width:calc(100vw - 36px);margin:0;padding:7px;
+  border:1px solid rgba(143,183,226,.2);border-radius:13px;background:rgba(7,20,35,.62);
+  backdrop-filter:blur(18px);box-shadow:0 14px 38px rgba(0,0,0,.25);gap:7px}
+body[data-page="gallery"] .home-search{min-width:240px;max-width:310px}
+body[data-page="gallery"] .home-search input{height:36px;border-color:rgba(143,183,226,.2);
+  background:rgba(255,255,255,.055);color:#e7f0fb;font-size:12.5px}
+body[data-page="gallery"] .home-search input::placeholder{color:#829bb6}
+body[data-page="gallery"] .home-search svg{stroke:#829bb6}
+body[data-page="gallery"] .home-view-toggle{background:rgba(255,255,255,.055);
+  border-color:rgba(143,183,226,.18)}
+body[data-page="gallery"] .home-view-toggle button{color:#9fb7d0;font-size:11.5px;padding:6px 10px}
+body[data-page="gallery"] .home-view-toggle button[aria-pressed="true"]{background:rgba(255,255,255,.12);
+  color:#fff;box-shadow:none}
+body[data-page="gallery"] .home-tools .btn.ghost{background:rgba(255,255,255,.045);
+  border-color:rgba(150,190,232,.22);color:#dbe9f8}
+body[data-page="gallery"] .home-tools .btn.ghost:hover{background:rgba(126,179,234,.16)}
+body[data-page="gallery"] .home-filters{position:fixed;left:clamp(18px,3vw,42px);bottom:84px;
+  z-index:90;display:flex;flex-wrap:nowrap;gap:6px;max-width:calc(100vw - 36px);
+  margin:0;padding:7px;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;
+  border:1px solid rgba(143,183,226,.16);border-radius:11px;background:rgba(7,20,35,.5);
+  backdrop-filter:blur(16px)}
+body[data-page="gallery"] .home-filters::-webkit-scrollbar{display:none}
+body[data-page="gallery"] .home-filter-divider{height:19px;background:rgba(143,183,226,.2);flex:0 0 auto}
+body[data-page="gallery"] .home-chip{padding:5px 9px;border-color:rgba(143,183,226,.16);
+  background:rgba(255,255,255,.045);color:#a9c0d8;font-size:11px;white-space:nowrap}
+body[data-page="gallery"] .home-chip:hover{border-color:rgba(160,200,240,.4);color:#fff;background:rgba(126,179,234,.12)}
+body[data-page="gallery"] .home-chip[aria-pressed="true"]{background:rgba(214,175,88,.18);
+  border-color:rgba(232,198,120,.45);color:#ffe8b0}
+body[data-page="gallery"] .home-chip[aria-pressed="true"] .n{color:#f3d48b}
+body[data-page="gallery"] .home-chip .swatch{box-shadow:0 0 7px currentColor}
+body[data-page="gallery"] .starmap-legend{position:fixed;right:clamp(18px,3vw,42px);bottom:24px;
+  z-index:90;border:1px solid rgba(143,183,226,.16);border-radius:11px;
+  padding:9px 13px;background:rgba(7,20,35,.5);backdrop-filter:blur(16px);
+  color:#8fa8c4;font-size:10.5px}
+body[data-page="gallery"] .starmap-detail{top:168px;right:clamp(20px,3vw,42px);width:min(330px,calc(100vw - 40px));
+  max-height:calc(100vh - 260px)}
+
+/* cinematic entrance */
+@keyframes gallery-rise{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:translateY(0)}}
+body[data-page="gallery"] .starmap-head{animation:gallery-rise .9s cubic-bezier(.2,.7,.2,1) both}
+body[data-page="gallery"] .home-stats{animation:gallery-rise .9s .08s cubic-bezier(.2,.7,.2,1) both}
+body[data-page="gallery"] .home-head{animation:gallery-rise .9s .14s cubic-bezier(.2,.7,.2,1) both}
+body[data-page="gallery"] .home-filters{animation:gallery-rise .9s .2s cubic-bezier(.2,.7,.2,1) both}
+body[data-page="gallery"] .home-tools{animation:gallery-rise .9s .26s cubic-bezier(.2,.7,.2,1) both}
+body[data-page="gallery"] .starmap-legend{animation:gallery-rise .9s .3s cubic-bezier(.2,.7,.2,1) both}
+@media(prefers-reduced-motion:reduce){
+  body[data-page="gallery"] .starmap-head,
+  body[data-page="gallery"] .home-stats,
+  body[data-page="gallery"] .home-head,
+  body[data-page="gallery"] .home-filters,
+  body[data-page="gallery"] .home-tools,
+  body[data-page="gallery"] .starmap-legend{animation:none}
+}
+
+/* full-screen card library */
+body[data-page="gallery"] .home-grid:not([hidden]){position:fixed;inset:0;z-index:70;
+  max-width:none;overflow-y:auto;background:
+    radial-gradient(circle at 12% 8%,rgba(219,230,247,.6),transparent 32%),
+    #f4f6fa;
+  padding:94px clamp(18px,4vw,48px) 170px;box-shadow:none}
+body[data-page="gallery"] .home-grid .home-group-title:first-child{margin-top:0}
+body[data-page="gallery"][data-gallery-view="cards"] .topbar{background:rgba(255,255,255,.97);
+  border-bottom:1px solid var(--line);backdrop-filter:blur(14px)}
+body[data-page="gallery"][data-gallery-view="cards"] .brand{color:var(--ink)}
+body[data-page="gallery"][data-gallery-view="cards"] .brand-text small{color:var(--muted)}
+body[data-page="gallery"][data-gallery-view="cards"] .brand-mark{background:transparent;
+  box-shadow:0 3px 12px rgba(7,21,35,.18)}
+body[data-page="gallery"][data-gallery-view="cards"] .main-nav a{color:var(--muted)}
+body[data-page="gallery"][data-gallery-view="cards"] .main-nav a.active{background:var(--accent-soft);color:var(--accent)}
+body[data-page="gallery"][data-gallery-view="cards"] .account{color:var(--muted);border-left-color:var(--line)}
+body[data-page="gallery"][data-gallery-view="cards"] .account b{color:var(--ink)}
+body[data-page="gallery"][data-gallery-view="cards"] .topbar .btn.ghost{background:#fff;
+  border-color:var(--line);color:var(--accent)}
+body[data-page="gallery"][data-gallery-view="cards"] .topbar .btn.ghost:hover{background:var(--accent-soft)}
+
+/* small screens: reduce overlays but keep the immersive canvas */
+@media(max-width:900px){
+  body[data-page="gallery"] .topbar-inner{flex-wrap:nowrap;overflow-x:auto;gap:12px;
+    padding:10px 14px;scrollbar-width:none}
+  body[data-page="gallery"] .topbar-inner::-webkit-scrollbar{display:none}
+  body[data-page="gallery"] .brand{flex:0 0 auto}
+  body[data-page="gallery"] .brand-text small{display:none}
+  body[data-page="gallery"] .main-nav{width:auto;margin-left:auto;flex-wrap:nowrap}
+  body[data-page="gallery"] .main-nav a{flex:0 0 auto;white-space:nowrap}
+  body[data-page="gallery"] .account{width:auto;border-left:0;padding-left:0;
+    flex-wrap:nowrap;white-space:nowrap}
+  body[data-page="gallery"] .starmap-head{left:18px;right:18px;display:block}
+  body[data-page="gallery"] .starmap-head h3{font-size:23px;letter-spacing:.03em;margin:0}
+  body[data-page="gallery"] .starmap-head h3::before{font-size:8px;letter-spacing:.2em;margin-bottom:7px}
+  body[data-page="gallery"] .starmap-head p{display:none}
+  body[data-page="gallery"] .starmap-tools{margin-top:9px;display:inline-flex}
+  body[data-page="gallery"] .home-stats,body[data-page="gallery"] .home-head{display:none!important}
+  body[data-page="gallery"] .home-tools{left:14px;right:14px;bottom:14px;max-width:none}
+  body[data-page="gallery"] .home-search{flex:1;min-width:0;max-width:none}
+  body[data-page="gallery"] .home-filters{left:14px;right:14px;bottom:74px;max-width:none}
+  body[data-page="gallery"] .starmap-legend{display:none}
+  body[data-page="gallery"] .starmap-detail{top:auto;left:14px;right:14px;bottom:140px;
+    width:auto;max-height:44vh}
+  body[data-page="gallery"] .home-grid:not([hidden]){padding-top:86px;padding-bottom:150px}
+}
 """
 
 GITHUB_URL = "https://github.com/Srusru6/Check-Mentor-finnal"
@@ -1638,10 +1977,40 @@ _GALLERY_HTML = """
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.6-3.6"></path></svg>
       <input id="home-search" type="text" placeholder="搜索姓名、院系或研究方向" autocomplete="off">
     </label>
+    <div class="home-view-toggle" id="home-view-toggle" role="group" aria-label="主页视图">
+      <button type="button" data-home-view="map" aria-pressed="true">星图</button>
+      <button type="button" data-home-view="cards" aria-pressed="false">卡片</button>
+    </div>
     <button class="btn ghost small admin-only" id="rebuild-homepages" type="button">重建全部主页</button>
   </div>
-  <div class="home-filters" id="home-filters" role="group" aria-label="按院系筛选"></div>
-  <div class="home-grid" id="home-grid">
+  <div class="home-filters" id="home-filters" role="group" aria-label="按院系与通过状态筛选"></div>
+  <section class="home-map-panel" id="home-map-panel" aria-label="北京大学物理学院导师星图">
+    <div class="starmap-head">
+      <div>
+        <h3>北京大学物理学院 · 导师星图</h3>
+        <p>学院为总中心，各系所为分中心 · 悬停查看，单击选择并放大</p>
+      </div>
+      <div class="starmap-tools">
+        <span class="starmap-zoom-label" id="starmap-zoom-label">100%</span>
+        <button class="starmap-btn" type="button" data-starmap-zoom="in" aria-label="放大">＋</button>
+        <button class="starmap-btn" type="button" data-starmap-zoom="out" aria-label="缩小">－</button>
+        <button class="starmap-btn" type="button" data-starmap-zoom="reset">重置视图</button>
+      </div>
+    </div>
+    <div class="starmap-stage" id="starmap-stage">
+      <canvas id="home-starmap-canvas" role="img" aria-label="北京大学物理学院各系所与导师关系水面星图"></canvas>
+      <div class="starmap-loading" id="starmap-loading">正在绘制导师星图…</div>
+      <div class="starmap-tooltip" id="starmap-tooltip" hidden></div>
+      <aside class="starmap-detail" id="starmap-detail" hidden></aside>
+      <div class="starmap-empty" id="starmap-empty" hidden>暂无导师数据</div>
+    </div>
+    <div class="starmap-legend">
+      <span><i class="legend-approved"></i>已通过</span>
+      <span><i class="legend-pending"></i>未通过</span>
+      <span>滚轮缩放 · 拖拽平移 · 单击选择 · 双击进入主页</span>
+    </div>
+  </section>
+  <div class="home-grid" id="home-grid" hidden>
     <div class="home-empty">加载中…</div>
   </div>
 </section>
@@ -1756,6 +2125,11 @@ _INDEX_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/site.webmanifest">
+<meta name="theme-color" content="#071523">
 <meta name="csrf-token" content="__CSRF__">
 <title>__PAGE_TITLE__ · Check-Mentor</title>
 <style>__CSS__</style>
@@ -1764,7 +2138,7 @@ _INDEX_HTML = """<!doctype html>
 <header class="topbar">
   <div class="topbar-inner">
     <a class="brand" href="/">
-      <span class="brand-mark" aria-hidden="true">CM</span>
+      <img class="brand-mark" src="/assets/logo-mark.svg" alt="" width="38" height="38">
       <span class="brand-text"><b>Check-Mentor</b><small>学术画像与导师主页</small></span>
     </a>
     <nav class="main-nav" aria-label="主导航">__NAV__</nav>
@@ -1866,7 +2240,11 @@ __PAGE_CONTENT__
   function formatTime(value) {
     if (!value) return '—';
     const date = new Date(value);
-    return isNaN(date.getTime()) ? value : date.toLocaleString('zh-CN', { hour12: false });
+    return isNaN(date.getTime()) ? value : date.toLocaleString('zh-CN', {
+      timeZone: 'Asia/Shanghai', hour12: false,
+      year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit'
+    });
   }
   function selectedFiles() {
     return fileInput ? Array.from(fileInput.files || []) : [];
@@ -2079,6 +2457,39 @@ __PAGE_CONTENT__
 
   let lastTeachersPayload = { teachers: [] };
   let activeDepartment = '';
+  let activeApproval = '';
+  let activeHomeView = 'map';
+  let starmapBound = false;
+  let starmapSceneSignature = null;
+  let starmapNodes = new Map();
+  let starmapEntities = new Map();
+  let starmapTeachers = new Map();
+  let starmapSelected = '';
+  let starmapCanvas = null;
+  let starmapCtx = null;
+  let starmapDpr = 1;
+  let starmapWidth = 0;
+  let starmapHeight = 0;
+  let starmapFit = 1;
+  let starmapCamera = { x: 0, y: 0, k: 1 };
+  let starmapHomeCamera = { x: 0, y: 0, k: 1 };
+  let starmapCameraTween = null;
+  let starmapCameraReady = false;
+  let starmapLinks = [];
+  let starmapPointer = { x: 0, y: 0, active: false };
+  let starmapHovered = '';
+  let starmapDrag = null;
+  let starmapSuppressClick = 0;
+  let starmapRaf = 0;
+  let starmapMesh = [];
+  let starmapDust = [];
+  let starmapRipples = [];
+  let starmapLastRipple = 0;
+  let starmapLastPointer = { x: 0, y: 0 };
+  let starmapVisibleNames = new Set();
+  let starmapVisibleDepts = new Set();
+  let starmapMeshCols = 15;
+  let starmapMeshRows = 10;
 
   const DEPT_COLORS = ['#8a5a2b', '#2f7d6b', '#2f5d9f', '#9a4d5a', '#63528f', '#5f7a3a', '#7a5a44'];
   const WEAK_AREAS = new Set([
@@ -2118,6 +2529,1116 @@ __PAGE_CONTENT__
     return raw;
   }
 
+  const STAR_DEPT_COLORS = [
+    '#7fb3ea', '#f5c75c', '#8fd6b4', '#c4a7f5', '#f4a7b9', '#f0b36b', '#72d4d9'
+  ];
+  const STAR_WORLD = { w: 1200, h: 780, cx: 600, cy: 390 };
+  function starTeacherKey(name) { return 'teacher:' + String(name || ''); }
+  function starDeptKey(name) { return 'dept:' + String(name || ''); }
+  function starColorFor(name) {
+    let hash = 0;
+    const text = String(name || '');
+    for (let index = 0; index < text.length; index += 1) {
+      hash = ((hash * 31) + text.charCodeAt(index)) >>> 0;
+    }
+    return STAR_DEPT_COLORS[hash % STAR_DEPT_COLORS.length];
+  }
+  function starClamp(value, low, high) {
+    return Math.max(low, Math.min(high, value));
+  }
+  function starEase(value) {
+    return 1 - Math.pow(1 - value, 3);
+  }
+  function starFont(size, weight) {
+    return String(weight || 600) + ' ' + size.toFixed(1)
+      + 'px "Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans SC",sans-serif';
+  }
+  function starSerifFont(size, weight) {
+    return String(weight || 600) + ' ' + size.toFixed(1)
+      + 'px "Noto Serif SC","Songti SC","STSong",Georgia,serif';
+  }
+  function starRoundRect(ctx, x, y, width, height, radius) {
+    const r = Math.min(radius, height / 2, width / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + width, y, x + width, y + height, r);
+    ctx.arcTo(x + width, y + height, x, y + height, r);
+    ctx.arcTo(x, y + height, x, y, r);
+    ctx.arcTo(x, y, x + width, y, r);
+    ctx.closePath();
+  }
+  function starIsVisible(entity) {
+    if (!entity) return false;
+    if (entity.type === 'root') return true;
+    if (entity.type === 'dept') return starmapVisibleDepts.has(entity.name);
+    return starmapVisibleNames.has(entity.name);
+  }
+  function buildStarMap(teachers) {
+    starmapTeachers = new Map();
+    starmapNodes = new Map();
+    starmapEntities = new Map();
+    starmapLinks = [];
+    teachers.forEach((teacher) => {
+      starmapTeachers.set(String(teacher.name || ''), teacher);
+    });
+    let seed = 20261204;
+    const random = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 4294967296;
+    };
+    const addEntity = (entity) => {
+      entity.phase = random() * Math.PI * 2;
+      entity.proximity = 0;
+      entity.sx = 0;
+      entity.sy = 0;
+      starmapNodes.set(entity.key, entity);
+      starmapEntities.set(entity.key, entity);
+    };
+
+    addEntity({
+      key: 'root', type: 'root', name: '北京大学物理学院', dept: '',
+      x: STAR_WORLD.cx, y: STAR_WORLD.cy, baseRadius: 46,
+      color: '#f4d27c', ampX: 1.1, ampY: 1.0,
+    });
+
+    const grouped = new Map();
+    teachers.forEach((teacher) => {
+      const dept = departmentOf(teacher);
+      if (!grouped.has(dept)) grouped.set(dept, []);
+      grouped.get(dept).push(teacher);
+    });
+    const deptNames = Array.from(grouped.keys()).sort((a, b) => {
+      const countDiff = grouped.get(b).length - grouped.get(a).length;
+      return countDiff || a.localeCompare(b, 'zh-Hans-CN');
+    });
+    const departmentLayouts = deptNames.map((dept, index) => {
+      const angle = deptNames.length
+        ? (-Math.PI / 2) + index * 2 * Math.PI / deptNames.length
+        : 0;
+      const x = STAR_WORLD.cx + Math.cos(angle) * 330;
+      const y = STAR_WORLD.cy + Math.sin(angle) * 195;
+      const list = grouped.get(dept).slice().sort((a, b) => {
+        return String(a.name || a.display_name || '').localeCompare(
+          String(b.name || b.display_name || ''), 'zh-Hans-CN'
+        );
+      });
+      const stars = list.map((teacher, starIndex) => {
+        const perRing = 5;
+        const ring = Math.floor(starIndex / perRing);
+        const ringIndex = starIndex % perRing;
+        const ringCount = Math.min(perRing, list.length - ring * perRing);
+        const spread = Math.min(1.5, 0.58 + ringCount * 0.16);
+        const offset = ringCount <= 1
+          ? 0
+          : (ringIndex - (ringCount - 1) / 2) * (spread / (ringCount - 1));
+        const distance = 104 + (ringIndex % 2) * 44 + ring * 62;
+        const starAngle = angle + offset;
+        return {
+          teacher: teacher,
+          x: x + Math.cos(starAngle) * distance,
+          y: y + Math.sin(starAngle) * distance * 0.82,
+        };
+      });
+      return {
+        dept: dept, x: x, y: y, count: list.length, stars: stars,
+        color: starColorFor(dept),
+      };
+    });
+
+    departmentLayouts.forEach((layout, index) => {
+      const deptKey = starDeptKey(layout.dept);
+      addEntity({
+        key: deptKey, type: 'dept', name: layout.dept, dept: layout.dept,
+        x: layout.x, y: layout.y, baseRadius: 22, count: layout.count,
+        color: layout.color, ampX: 2.0, ampY: 1.8,
+      });
+      starmapLinks.push({
+        from: 'root', to: deptKey, kind: 'root',
+        color: layout.color, phase: random() * Math.PI * 2,
+      });
+      layout.stars.forEach((star) => {
+        const teacher = star.teacher;
+        const name = String(teacher.name || '');
+        const key = starTeacherKey(name);
+        const approved = !!teacher.approved;
+        addEntity({
+          key: key, type: 'teacher', name: name, dept: layout.dept,
+          teacher: teacher, x: star.x, y: star.y, baseRadius: 6.1,
+          color: approved ? '#ffd166' : layout.color, approved: approved,
+          ampX: 3.2 + random() * 2.2, ampY: 3.8 + random() * 2.8,
+        });
+        starmapLinks.push({
+          from: deptKey, to: key, kind: 'teacher',
+          color: layout.color, phase: random() * Math.PI * 2,
+        });
+      });
+      const next = departmentLayouts[(index + 1) % departmentLayouts.length];
+      if (next && next !== layout) {
+        starmapLinks.push({
+          from: deptKey, to: starDeptKey(next.dept), kind: 'ring',
+          color: '#6f9cc9', phase: random() * Math.PI * 2,
+        });
+      }
+      layout.stars.forEach((star, starIndex) => {
+        const nextStar = layout.stars[starIndex + 1];
+        if (!nextStar) return;
+        starmapLinks.push({
+          from: starTeacherKey(star.teacher.name),
+          to: starTeacherKey(nextStar.teacher.name),
+          kind: 'peer', color: layout.color,
+          phase: random() * Math.PI * 2,
+        });
+      });
+    });
+
+    starmapMeshCols = 15;
+    starmapMeshRows = 10;
+    starmapMesh = [];
+    for (let row = 0; row < starmapMeshRows; row += 1) {
+      const points = [];
+      for (let col = 0; col < starmapMeshCols; col += 1) {
+        points.push({
+          x: 18 + col * (STAR_WORLD.w - 36) / (starmapMeshCols - 1)
+            + (random() - 0.5) * 24,
+          y: 8 + row * (STAR_WORLD.h - 16) / (starmapMeshRows - 1)
+            + (random() - 0.5) * 20,
+          phase: random() * Math.PI * 2,
+          amp: 4 + random() * 5,
+          depth: 0.45 + random() * 0.55,
+          sx: 0, sy: 0,
+        });
+      }
+      starmapMesh.push(points);
+    }
+    starmapDust = [];
+    for (let index = 0; index < 65; index += 1) {
+      starmapDust.push({
+        x: random() * STAR_WORLD.w,
+        y: random() * STAR_WORLD.h,
+        size: 0.5 + random() * 1.25,
+        phase: random() * Math.PI * 2,
+      });
+    }
+    const loading = $('starmap-loading');
+    if (loading) loading.hidden = true;
+  }
+  function renderStarMap(teachers, visibleTeachers) {
+    if (!$('home-starmap-canvas')) return;
+    initStarMap();
+    const signature = teachers.map((teacher) => [
+      teacher.name, teacher.display_name, teacher.department,
+      teacher.approved ? '1' : '0', teacher.papers,
+      (teacher.research_areas || []).join(',')
+    ].join('~')).join('|');
+    if (signature !== starmapSceneSignature) {
+      buildStarMap(teachers);
+      starmapSceneSignature = signature;
+      if (starmapSelected && starmapEntities.has(starmapSelected)) {
+        renderStarDetail(starmapSelected);
+      } else if (starmapSelected) {
+        clearStarSelection();
+      }
+    }
+    applyStarFilter(visibleTeachers || []);
+  }
+  function applyStarFilter(visibleTeachers) {
+    const teachers = Array.isArray(visibleTeachers) ? visibleTeachers : [];
+    starmapVisibleNames = new Set(teachers.map((teacher) => String(teacher.name || '')));
+    starmapVisibleDepts = new Set(teachers.map((teacher) => departmentOf(teacher)));
+    if (starmapSelected.indexOf('teacher:') === 0) {
+      const selectedName = starmapSelected.slice('teacher:'.length);
+      if (!starmapVisibleNames.has(selectedName)) clearStarSelection();
+    } else if (starmapSelected.indexOf('dept:') === 0) {
+      const selectedDept = starmapSelected.slice('dept:'.length);
+      if (!starmapVisibleDepts.has(selectedDept)) clearStarSelection();
+    }
+    const empty = $('starmap-empty');
+    if (empty) {
+      empty.hidden = starmapVisibleNames.size > 0;
+      empty.textContent = starmapTeachers.size
+        ? '当前筛选没有匹配的导师。'
+        : '暂无导师数据。';
+    }
+  }
+  function syncGalleryInsets() {
+    const topbar = document.querySelector('.topbar');
+    const topbarHeight = topbar
+      ? topbar.getBoundingClientRect().height : 64;
+    const compact = window.innerWidth <= 900;
+    const titleTop = Math.round(topbarHeight + (compact ? 12 : 22));
+    const statsTop = titleTop + (compact ? 62 : 117);
+    const hintTop = statsTop + (compact ? 50 : 60);
+    const root = document.documentElement;
+    root.style.setProperty('--gallery-title-top', titleTop + 'px');
+    root.style.setProperty('--gallery-stats-top', statsTop + 'px');
+    root.style.setProperty('--gallery-hint-top', hintTop + 'px');
+  }
+  function starHomeCamera() {
+    const fit = Math.min(
+      starmapWidth / STAR_WORLD.w, starmapHeight / STAR_WORLD.h
+    );
+    const k = fit * 0.92;
+    return {
+      x: starmapWidth / 2 - STAR_WORLD.cx * k,
+      y: starmapHeight * 0.48 - STAR_WORLD.cy * k,
+      k: k,
+    };
+  }
+  function updateStarZoomLabel() {
+    const label = $('starmap-zoom-label');
+    if (!label) return;
+    const fit = starmapFit || 1;
+    label.textContent = Math.round(starmapCamera.k / fit * 100) + '%';
+  }
+  function resizeStarCanvas(resetCamera) {
+    const stage = $('starmap-stage');
+    if (!starmapCanvas || !stage) return;
+    const rect = stage.getBoundingClientRect();
+    if (rect.width < 40 || rect.height < 40) return;
+    const firstSize = starmapWidth === 0;
+    starmapWidth = rect.width;
+    starmapHeight = rect.height;
+    starmapDpr = Math.min(2, window.devicePixelRatio || 1);
+    starmapCanvas.width = Math.round(starmapWidth * starmapDpr);
+    starmapCanvas.height = Math.round(starmapHeight * starmapDpr);
+    starmapCanvas.style.width = starmapWidth + 'px';
+    starmapCanvas.style.height = starmapHeight + 'px';
+    starmapFit = Math.min(
+      starmapWidth / STAR_WORLD.w, starmapHeight / STAR_WORLD.h
+    ) || 1;
+    starmapHomeCamera = starHomeCamera();
+    if (resetCamera || firstSize || !starmapCameraReady) {
+      starmapCamera = Object.assign({}, starmapHomeCamera);
+      starmapCameraReady = true;
+    }
+    updateStarZoomLabel();
+  }
+  function starCanvasPoint(event) {
+    if (!starmapCanvas) return { x: 0, y: 0 };
+    const rect = starmapCanvas.getBoundingClientRect();
+    return { x: event.clientX - rect.left, y: event.clientY - rect.top };
+  }
+  function animateStarCamera(target, duration) {
+    starmapCameraTween = {
+      from: Object.assign({}, starmapCamera),
+      to: Object.assign({}, target),
+      started: performance.now(),
+      duration: duration || 460,
+    };
+  }
+  function focusStar(key) {
+    const entity = starmapEntities.get(key);
+    if (!entity) return;
+    if (activeHomeView !== 'map') setHomeView('map');
+    if (entity.type === 'root') {
+      animateStarCamera(Object.assign({}, starmapHomeCamera));
+      return;
+    }
+    const targetK = Math.max(
+      starmapCamera.k, starmapFit * (entity.type === 'teacher' ? 1.7 : 1.28)
+    );
+    animateStarCamera({
+      x: starmapWidth * 0.44 - entity.x * targetK,
+      y: starmapHeight * 0.5 - entity.y * targetK,
+      k: targetK,
+    });
+  }
+  function zoomStarAt(point, factor) {
+    starmapCameraTween = null;
+    const minScale = starmapFit * 0.62;
+    const maxScale = starmapFit * 4.4;
+    const nextScale = starClamp(starmapCamera.k * factor, minScale, maxScale);
+    const ratio = nextScale / starmapCamera.k;
+    starmapCamera.x = point.x - (point.x - starmapCamera.x) * ratio;
+    starmapCamera.y = point.y - (point.y - starmapCamera.y) * ratio;
+    starmapCamera.k = nextScale;
+    updateStarZoomLabel();
+  }
+  function findStarNodeAt(x, y) {
+    let found = null;
+    let foundDistance = Infinity;
+    const zoomBoost = Math.max(
+      0.9, Math.min(2.3, starmapCamera.k / Math.max(starmapFit, 0.001))
+    );
+    starmapEntities.forEach((entity) => {
+      if (!starIsVisible(entity)) return;
+      const radius = (entity.type === 'root' ? 46 : entity.type === 'dept' ? 27 : 20)
+        * zoomBoost;
+      const distance = Math.hypot(entity.sx - x, entity.sy - y);
+      if (distance < radius && distance < foundDistance) {
+        found = entity;
+        foundDistance = distance;
+      }
+    });
+    return found;
+  }
+  function starTooltipHtml(entity) {
+    if (entity.type === 'teacher') {
+      const teacher = entity.teacher || {};
+      return '<b>' + esc(teacher.display_name || teacher.name || entity.name) + '</b>'
+        + '<span class="muted">' + esc(entity.dept) + ' · '
+        + (teacher.approved ? '已通过' : '未通过') + '</span>';
+    }
+    if (entity.type === 'dept') {
+      return '<b>' + esc(entity.name) + '</b>'
+        + '<span class="muted">分中心 · ' + entity.count + ' 位导师</span>';
+    }
+    return '<b>北京大学物理学院</b><span class="muted">总中心</span>';
+  }
+  function starTooltipPosition(x, y) {
+    const tooltip = $('starmap-tooltip');
+    if (!tooltip) return;
+    tooltip.style.left = starClamp(x, 80, starmapWidth - 80) + 'px';
+    tooltip.style.top = starClamp(y, 56, starmapHeight - 24) + 'px';
+  }
+  function setStarHovered(key, x, y) {
+    if (key !== starmapHovered) {
+      starmapHovered = key;
+      const tooltip = $('starmap-tooltip');
+      if (key) {
+        const entity = starmapEntities.get(key);
+        if (tooltip && entity) {
+          tooltip.innerHTML = starTooltipHtml(entity);
+          tooltip.hidden = false;
+        }
+      } else if (tooltip) {
+        tooltip.hidden = true;
+      }
+      if (starmapCanvas) {
+        starmapCanvas.classList.toggle('is-hovering', !!key);
+      }
+    }
+    if (key) starTooltipPosition(x, y);
+  }
+  function hideStarTooltip() {
+    starmapHovered = '';
+    const tooltip = $('starmap-tooltip');
+    if (tooltip) tooltip.hidden = true;
+    if (starmapCanvas) starmapCanvas.classList.remove('is-hovering');
+  }
+  function teacherForStar(entity) {
+    if (!entity) return null;
+    return entity.teacher || starmapTeachers.get(String(entity.name || ''));
+  }
+  function renderStarDetail(key) {
+    const detail = $('starmap-detail');
+    const entity = starmapEntities.get(key);
+    if (!detail || !entity) return;
+    let html = '<button class="starmap-close" type="button" data-detail-close aria-label="关闭">×</button>';
+    if (entity.type === 'teacher') {
+      const teacher = teacherForStar(entity);
+      if (!teacher) return;
+      const approved = !!teacher.approved;
+      const areas = cleanAreas(teacher)
+        .map((area) => '<span class="starmap-tag">' + esc(area) + '</span>').join('');
+      const actions = [];
+      actions.push('<a class="btn small" href="' + esc(withToken(teacher.homepage_url)) + '" target="_blank" rel="noopener">进入主页</a>');
+      if (teacher.has_report) {
+        actions.push('<a class="btn ghost small" href="' + esc(withToken(teacher.report_url)) + '" target="_blank" rel="noopener">官方报告</a>');
+      }
+      if (IS_REVIEWER) {
+        actions.push('<a class="btn ghost small" href="' + esc(withToken(teacher.review_url)) + '">审核对比</a>');
+      } else if (IS_EDITOR || IS_ADMIN) {
+        actions.push('<a class="btn ghost small" href="/report/' + encodeURIComponent(teacher.name) + '/edit">编辑报告</a>');
+      }
+      if (teacher.has_dashboard) {
+        actions.push('<a class="btn ghost small" href="' + esc(withToken(teacher.dashboard_url)) + '" target="_blank" rel="noopener">数据看板</a>');
+      }
+      html += '<h4>' + esc(teacher.display_name || teacher.name) + '</h4>'
+        + '<div class="starmap-detail-sub">' + esc(entity.dept) + '</div>'
+        + '<span class="starmap-status ' + (approved ? 'ok' : 'no') + '">'
+        + (approved ? '已通过' : '未通过') + '</span>'
+        + '<div class="starmap-detail-tags">' + (areas || '<span class="starmap-tag">研究方向待整理</span>') + '</div>'
+        + '<div class="starmap-detail-sub">' + Number(teacher.papers || 0) + ' 篇论文 · 双击星点可直接进入主页</div>'
+        + '<div class="starmap-detail-actions">' + actions.join('') + '</div>';
+    } else if (entity.type === 'dept') {
+      const list = Array.from(starmapTeachers.values())
+        .filter((teacher) => departmentOf(teacher) === entity.name)
+        .sort((a, b) => String(a.name || a.display_name || '').localeCompare(
+          String(b.name || b.display_name || ''), 'zh-Hans-CN'
+        ));
+      const links = list.map((teacher) => (
+        '<button class="starmap-dept-link" type="button" data-star-teacher="'
+        + esc(teacher.name) + '"><span>' + esc(teacher.display_name || teacher.name)
+        + '</span><span>' + (teacher.approved ? '已通过' : '未通过') + '</span></button>'
+      )).join('');
+      html += '<h4>' + esc(entity.name) + '</h4>'
+        + '<div class="starmap-detail-sub">分中心 · ' + list.length + ' 位导师</div>'
+        + '<div class="starmap-detail-actions"><button class="btn ghost small" type="button" data-star-dept-filter="'
+        + esc(entity.name) + '">仅显示该系所</button></div>'
+        + '<div class="starmap-dept-list">' + (links || '<span class="starmap-detail-sub">暂无导师</span>') + '</div>';
+    } else {
+      const approvedTotal = Array.from(starmapTeachers.values())
+        .filter((teacher) => teacher.approved).length;
+      html += '<h4>北京大学物理学院</h4>'
+        + '<div class="starmap-detail-sub">总中心 · 连接所有系所与导师</div>'
+        + '<div class="starmap-detail-sub" style="margin-top:8px">'
+        + starmapTeachers.size + ' 位导师 · ' + approvedTotal
+        + ' 位已通过<br>滚轮缩放 · 拖拽平移 · 单击选择并聚焦</div>';
+    }
+    detail.innerHTML = html;
+    detail.hidden = false;
+  }
+  function selectStarKey(key, focus) {
+    const entity = starmapEntities.get(key);
+    if (!entity) return;
+    starmapSelected = key;
+    renderStarDetail(key);
+    if (focus) focusStar(key);
+  }
+  function clearStarSelection() {
+    starmapSelected = '';
+    const detail = $('starmap-detail');
+    if (detail) detail.hidden = true;
+  }
+  function setHomeView(view) {
+    activeHomeView = view === 'cards' ? 'cards' : 'map';
+    document.body.dataset.galleryView = activeHomeView;
+    const mapPanel = $('home-map-panel');
+    const grid = $('home-grid');
+    if (mapPanel) mapPanel.hidden = activeHomeView !== 'map';
+    if (grid) grid.hidden = activeHomeView !== 'cards';
+    document.querySelectorAll('[data-home-view]').forEach((button) => {
+      button.setAttribute(
+        'aria-pressed', button.dataset.homeView === activeHomeView ? 'true' : 'false'
+      );
+    });
+    if (activeHomeView === 'map') {
+      requestAnimationFrame(() => {
+        resizeStarCanvas(false);
+        startStarMapLoop();
+      });
+    } else {
+      stopStarMapLoop();
+      hideStarTooltip();
+    }
+  }
+  function startStarMapLoop() {
+    if (starmapRaf) return;
+    starmapRaf = requestAnimationFrame(starLoop);
+  }
+  function stopStarMapLoop() {
+    if (starmapRaf) cancelAnimationFrame(starmapRaf);
+    starmapRaf = 0;
+  }
+  function starLoop(now) {
+    starmapRaf = 0;
+    if (activeHomeView !== 'map' || !starmapCtx) return;
+    drawStarFrame(now || performance.now());
+    starmapRaf = requestAnimationFrame(starLoop);
+  }
+  function drawStarFrame(now) {
+    const ctx = starmapCtx;
+    if (!ctx) return;
+    if (starmapCameraTween) {
+      const tween = starmapCameraTween;
+      const progress = Math.min(
+        1, (now - tween.started) / Math.max(1, tween.duration)
+      );
+      const eased = starEase(progress);
+      starmapCamera = {
+        x: tween.from.x + (tween.to.x - tween.from.x) * eased,
+        y: tween.from.y + (tween.to.y - tween.from.y) * eased,
+        k: tween.from.k + (tween.to.k - tween.from.k) * eased,
+      };
+      if (progress >= 1) starmapCameraTween = null;
+      updateStarZoomLabel();
+    }
+    ctx.setTransform(starmapDpr, 0, 0, starmapDpr, 0, 0);
+    ctx.clearRect(0, 0, starmapWidth, starmapHeight);
+    const t = now || performance.now();
+    starmapEntities.forEach((entity) => {
+      const waveX = Math.sin(t * 0.00055 + entity.phase) * entity.ampX;
+      const waveY = Math.cos(t * 0.0007 + entity.phase * 1.17) * entity.ampY;
+      entity.sx = (entity.x + waveX) * starmapCamera.k + starmapCamera.x;
+      entity.sy = (entity.y + waveY) * starmapCamera.k + starmapCamera.y;
+      entity.proximity = 0;
+      if (starmapPointer.active) {
+        const distance = Math.hypot(
+          entity.sx - starmapPointer.x, entity.sy - starmapPointer.y
+        );
+        entity.proximity = Math.max(0, 1 - distance / 118);
+      }
+    });
+    if (starmapPointer.active && !starmapDrag) {
+      const hovered = findStarNodeAt(starmapPointer.x, starmapPointer.y);
+      setStarHovered(
+        hovered ? hovered.key : '', starmapPointer.x, starmapPointer.y
+      );
+    }
+    drawStarAmbient(ctx, t);
+    drawStarMesh(ctx, t);
+    drawStarLinks(ctx, t);
+    drawStarNodes(ctx, t);
+    drawStarLens(ctx, t);
+  }
+  function drawStarAmbient(ctx, now) {
+    const root = starmapEntities.get('root');
+    if (root && root.sx) {
+      const radius = Math.max(170, 220 * Math.min(1.8, starmapCamera.k));
+      const glow = ctx.createRadialGradient(
+        root.sx, root.sy, 0, root.sx, root.sy, radius
+      );
+      glow.addColorStop(0, 'rgba(238,195,102,.13)');
+      glow.addColorStop(0.34, 'rgba(85,134,188,.07)');
+      glow.addColorStop(1, 'rgba(3,9,17,0)');
+      ctx.fillStyle = glow;
+      ctx.fillRect(root.sx - radius, root.sy - radius, radius * 2, radius * 2);
+    }
+    if (starmapPointer.active) {
+      const pointerGlow = ctx.createRadialGradient(
+        starmapPointer.x, starmapPointer.y, 0,
+        starmapPointer.x, starmapPointer.y, 170
+      );
+      pointerGlow.addColorStop(0, 'rgba(92,190,242,.10)');
+      pointerGlow.addColorStop(0.5, 'rgba(70,144,208,.045)');
+      pointerGlow.addColorStop(1, 'rgba(3,9,17,0)');
+      ctx.fillStyle = pointerGlow;
+      ctx.fillRect(
+        starmapPointer.x - 170, starmapPointer.y - 170, 340, 340
+      );
+    }
+    ctx.save();
+    ctx.strokeStyle = 'rgba(117,174,222,.08)';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([2, 9]);
+    ctx.lineDashOffset = -now * 0.004;
+    [250, 342].forEach((radius) => {
+      ctx.beginPath();
+      ctx.arc(
+        STAR_WORLD.cx * starmapCamera.k + starmapCamera.x,
+        STAR_WORLD.cy * starmapCamera.k + starmapCamera.y,
+        radius * starmapCamera.k, 0, Math.PI * 2
+      );
+      ctx.stroke();
+    });
+    ctx.restore();
+
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    const currentGradient = ctx.createLinearGradient(0, 0, starmapWidth, 0);
+    currentGradient.addColorStop(0, 'rgba(55,126,184,0)');
+    currentGradient.addColorStop(0.3, 'rgba(73,157,211,.05)');
+    currentGradient.addColorStop(0.68, 'rgba(64,139,194,.035)');
+    currentGradient.addColorStop(1, 'rgba(55,126,184,0)');
+    for (let band = 0; band < 4; band += 1) {
+      ctx.beginPath();
+      const baseY = starmapHeight * (0.22 + band * 0.18);
+      for (let x = -40; x <= starmapWidth + 40; x += 22) {
+        const y = baseY
+          + Math.sin(x * 0.0042 + now * 0.00032 + band * 1.7) * 24
+          + Math.sin(x * 0.0016 - now * 0.00021 + band) * 14;
+        if (x <= 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.strokeStyle = currentGradient;
+      ctx.lineWidth = 26 + band * 8;
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    ctx.save();
+    starmapDust.forEach((star) => {
+      const sx = star.x * starmapCamera.k + starmapCamera.x;
+      const sy = star.y * starmapCamera.k + starmapCamera.y;
+      if (sx < -10 || sy < -10 || sx > starmapWidth + 10 || sy > starmapHeight + 10) {
+        return;
+      }
+      const alpha = 0.12 + 0.22 * (0.5 + 0.5 * Math.sin(now * 0.001 + star.phase));
+      ctx.fillStyle = 'rgba(197,222,250,' + alpha.toFixed(3) + ')';
+      ctx.beginPath();
+      ctx.arc(sx, sy, star.size, 0, Math.PI * 2);
+      ctx.fill();
+    });
+    ctx.restore();
+  }
+  function drawStarMesh(ctx, now) {
+    if (!starmapMesh.length) return;
+    const pointer = starmapPointer;
+    const k = starmapCamera.k;
+    const lensRadius = 190;
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    for (let row = 0; row < starmapMesh.length; row += 1) {
+      starmapMesh[row].forEach((point) => {
+        const waveX = Math.sin(now * 0.00048 + point.phase) * point.amp;
+        const waveY = Math.cos(now * 0.00062 + point.phase * 1.3) * point.amp;
+        let sx = (point.x + waveX) * k + starmapCamera.x;
+        let sy = (point.y + waveY) * k + starmapCamera.y;
+        point.lens = 0;
+        if (pointer.active) {
+          const dx = sx - pointer.x;
+          const dy = sy - pointer.y;
+          const distance = Math.hypot(dx, dy) || 1;
+          if (distance < lensRadius) {
+            const strength = Math.pow(1 - distance / lensRadius, 2);
+            point.lens = strength;
+            sx += dx / distance * strength * 22;
+            sy += dy / distance * strength * 22;
+          }
+        }
+        point.sx = sx;
+        point.sy = sy;
+      });
+    }
+    for (let row = 0; row < starmapMesh.length; row += 1) {
+      for (let col = 0; col < starmapMesh[row].length; col += 1) {
+        const point = starmapMesh[row][col];
+        const right = starmapMesh[row][col + 1];
+        const below = starmapMesh[row + 1] ? starmapMesh[row + 1][col] : null;
+        [right, below].forEach((next) => {
+          if (!next) return;
+          if (point.sx < -40 || point.sy < -40
+            || point.sx > starmapWidth + 40 || point.sy > starmapHeight + 40) return;
+          const alpha = 0.035 + 0.045 * point.depth
+            + 0.055 * Math.max(point.lens || 0, next.lens || 0);
+          ctx.strokeStyle = 'rgba(93,163,219,' + alpha.toFixed(3) + ')';
+          ctx.lineWidth = 0.7 + 0.25 * point.depth;
+          const midX = (point.sx + next.sx) / 2
+            + Math.sin(now * 0.0005 + point.phase) * 2;
+          const midY = (point.sy + next.sy) / 2
+            + Math.cos(now * 0.00055 + point.phase) * 2;
+          ctx.beginPath();
+          ctx.moveTo(point.sx, point.sy);
+          ctx.quadraticCurveTo(midX, midY, next.sx, next.sy);
+          ctx.stroke();
+        });
+        if (point.sx < -5 || point.sy < -5
+          || point.sx > starmapWidth + 5 || point.sy > starmapHeight + 5) return;
+        const alpha = 0.12 + 0.18 * point.depth + 0.3 * (point.lens || 0);
+        ctx.fillStyle = 'rgba(140,199,244,' + alpha.toFixed(3) + ')';
+        ctx.beginPath();
+        ctx.arc(point.sx, point.sy, 0.7 + point.depth * 0.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+  }
+  function drawStarLinks(ctx, now) {
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    starmapLinks.forEach((link) => {
+      const from = starmapEntities.get(link.from);
+      const to = starmapEntities.get(link.to);
+      if (!from || !to || !from.sx || !to.sx) return;
+      const visible = starIsVisible(from) && starIsVisible(to);
+      const alpha = visible
+        ? (link.kind === 'root' ? 0.48 : link.kind === 'ring' ? 0.10 : 0.28)
+        : 0.018;
+      if (alpha < 0.02) return;
+      const dx = to.sx - from.sx;
+      const dy = to.sy - from.sy;
+      const length = Math.hypot(dx, dy) || 1;
+      const bend = Math.sin(now * 0.0006 + link.phase) * Math.min(24, length * 0.08);
+      const controlX = (from.sx + to.sx) / 2 - dy / length * bend;
+      const controlY = (from.sy + to.sy) / 2 + dx / length * bend;
+      ctx.globalAlpha = alpha;
+      ctx.strokeStyle = link.color;
+      ctx.lineWidth = link.kind === 'root' ? 1.3 : 0.85;
+      ctx.shadowColor = link.color;
+      ctx.shadowBlur = link.kind === 'root' ? 9 : 5;
+      ctx.beginPath();
+      ctx.moveTo(from.sx, from.sy);
+      ctx.quadraticCurveTo(controlX, controlY, to.sx, to.sy);
+      ctx.stroke();
+      if (link.kind === 'root' || link.kind === 'teacher') {
+        const phase = (now * 0.00012 + link.phase) % 1;
+        const oneMinus = 1 - phase;
+        const pulseX = oneMinus * oneMinus * from.sx
+          + 2 * oneMinus * phase * controlX + phase * phase * to.sx;
+        const pulseY = oneMinus * oneMinus * from.sy
+          + 2 * oneMinus * phase * controlY + phase * phase * to.sy;
+        ctx.globalAlpha = alpha + 0.25;
+        ctx.fillStyle = link.color;
+        ctx.beginPath();
+        ctx.arc(pulseX, pulseY, link.kind === 'root' ? 2.1 : 1.4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    });
+    ctx.restore();
+  }
+  function drawStarNodes(ctx, now) {
+    const root = starmapEntities.get('root');
+    if (root) drawStarRoot(ctx, root, now);
+    starmapEntities.forEach((entity) => {
+      if (entity.type === 'dept') drawStarDept(ctx, entity, now);
+    });
+    starmapEntities.forEach((entity) => {
+      if (entity.type === 'teacher') drawStarTeacher(ctx, entity, now);
+    });
+  }
+  function drawStarRoot(ctx, entity, now) {
+    const r = entity.baseRadius * starmapCamera.k
+      * (1 + 0.025 * Math.sin(now * 0.0012 + entity.phase));
+    const pulse = 1 + 0.025 * Math.sin(now * 0.0009);
+    ctx.save();
+    ctx.shadowColor = 'rgba(244,202,103,.7)';
+    ctx.shadowBlur = 28 * Math.min(1.8, starmapCamera.k);
+    ctx.strokeStyle = 'rgba(219,179,85,.2)';
+    ctx.lineWidth = 1;
+    [1.55, 1.22].forEach((factor) => {
+      ctx.beginPath();
+      ctx.arc(entity.sx, entity.sy, r * factor * pulse, 0, Math.PI * 2);
+      ctx.stroke();
+    });
+    ctx.setLineDash([3, 7]);
+    ctx.strokeStyle = 'rgba(240,206,126,.38)';
+    ctx.beginPath();
+    ctx.arc(entity.sx, entity.sy, r * 1.34, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    const sphere = ctx.createRadialGradient(
+      entity.sx - r * 0.28, entity.sy - r * 0.3, r * 0.08,
+      entity.sx, entity.sy, r
+    );
+    sphere.addColorStop(0, '#fff9df');
+    sphere.addColorStop(0.34, '#f6d477');
+    sphere.addColorStop(0.78, '#b78a2d');
+    sphere.addColorStop(1, '#6f4c0e');
+    ctx.fillStyle = sphere;
+    ctx.beginPath();
+    ctx.arc(entity.sx, entity.sy, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const titleSize = starClamp(r * 0.31, 12, 25);
+    ctx.font = starSerifFont(titleSize, 700);
+    ctx.lineWidth = Math.max(2, titleSize * 0.14);
+    ctx.strokeStyle = 'rgba(18,24,28,.72)';
+    ctx.fillStyle = '#fff9e7';
+    ctx.strokeText('北京大学', entity.sx, entity.sy - r * 0.26);
+    ctx.fillText('北京大学', entity.sx, entity.sy - r * 0.26);
+    ctx.strokeText('物理学院', entity.sx, entity.sy + r * 0.06);
+    ctx.fillText('物理学院', entity.sx, entity.sy + r * 0.06);
+    ctx.font = starFont(Math.max(6.5, titleSize * 0.39), 700);
+    ctx.fillStyle = 'rgba(255,247,218,.7)';
+    ctx.fillText('PEKING UNIVERSITY', entity.sx, entity.sy + r * 0.57);
+    if (starmapSelected === 'root' || entity.proximity > 0.15) {
+      ctx.strokeStyle = 'rgba(255,239,184,.9)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(entity.sx, entity.sy, r * 1.48, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+  function drawStarDept(ctx, entity, now) {
+    const visible = starIsVisible(entity);
+    const hover = starClamp(entity.proximity, 0, 1);
+    const r = entity.baseRadius * starmapCamera.k * (1 + 0.38 * hover);
+    ctx.save();
+    ctx.globalAlpha = visible ? 1 : 0.12;
+    ctx.shadowColor = entity.color;
+    ctx.shadowBlur = 16 * Math.min(1.7, starmapCamera.k);
+    ctx.fillStyle = 'rgba(5,17,31,.86)';
+    ctx.strokeStyle = entity.color;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(entity.sx, entity.sy, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = entity.color;
+    ctx.globalAlpha *= 0.9;
+    ctx.beginPath();
+    ctx.arc(entity.sx, entity.sy, r * 0.22, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.globalAlpha = visible ? 0.96 : 0.1;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#f7fbff';
+    ctx.font = starFont(starClamp(9 * starmapCamera.k, 8, 13), 800);
+    ctx.fillText(String(entity.count), entity.sx, entity.sy + 0.5);
+    const labelSize = starClamp(
+      13 * Math.max(0.9, Math.min(1.45, starmapCamera.k)) * (1 + 0.24 * hover),
+      10.5, 18
+    );
+    const labelY = entity.y < STAR_WORLD.cy
+      ? entity.sy + r + labelSize + 7
+      : entity.sy - r - labelSize * 0.7 - 5;
+    ctx.font = starFont(labelSize, 700);
+    ctx.lineWidth = Math.max(2.5, labelSize * 0.2);
+    ctx.strokeStyle = 'rgba(4,13,24,.8)';
+    ctx.fillStyle = hover > 0.28 ? '#ffffff' : '#dbe9fb';
+    ctx.strokeText(entity.name, entity.sx, labelY);
+    ctx.fillText(entity.name, entity.sx, labelY);
+    if (starmapSelected === entity.key || hover > 0.27) {
+      ctx.strokeStyle = 'rgba(255,255,255,.42)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.arc(entity.sx, entity.sy, r * 1.35, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+  function drawStarTeacher(ctx, entity, now) {
+    const visible = starIsVisible(entity);
+    const hover = starClamp(entity.proximity, 0, 1);
+    const selected = starmapSelected === entity.key;
+    const base = entity.baseRadius * starmapCamera.k;
+    const radius = base * (1 + 1.05 * hover) * (selected ? 1.12 : 1);
+    const teacher = teacherForStar(entity) || {};
+    const approved = !!teacher.approved;
+    ctx.save();
+    ctx.globalAlpha = visible ? 1 : 0.12;
+    const halo = ctx.createRadialGradient(
+      entity.sx, entity.sy, 0, entity.sx, entity.sy, Math.max(12, radius * 3.2)
+    );
+    halo.addColorStop(0, approved ? 'rgba(255,213,111,.25)' : 'rgba(127,179,234,.18)');
+    halo.addColorStop(1, 'rgba(4,13,24,0)');
+    ctx.fillStyle = halo;
+    ctx.fillRect(
+      entity.sx - radius * 3.4, entity.sy - radius * 3.4,
+      radius * 6.8, radius * 6.8
+    );
+    ctx.shadowColor = approved ? 'rgba(255,213,111,.85)' : (entity.color + 'cc');
+    ctx.shadowBlur = (approved ? 15 : 10) * Math.min(1.7, starmapCamera.k);
+    ctx.fillStyle = approved ? '#ffd166' : entity.color;
+    ctx.beginPath();
+    for (let point = 0; point < 10; point += 1) {
+      const starRadius = point % 2 ? radius * 0.4 : radius * 1.35;
+      const angle = (-Math.PI / 2) + point * Math.PI / 5;
+      const x = entity.sx + Math.cos(angle) * starRadius;
+      const y = entity.sy + Math.sin(angle) * starRadius;
+      if (point === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    const labelSize = starClamp(
+      12.5 * Math.max(0.9, Math.min(1.4, starmapCamera.k)) * (1 + 0.46 * hover),
+      10.5, 22
+    );
+    const labelRight = entity.x >= STAR_WORLD.cx;
+    const offset = radius + 9 + hover * 4;
+    const labelX = entity.sx + (labelRight ? offset : -offset);
+    const labelY = entity.sy + 0.5;
+    const labelText = String(teacher.name || teacher.display_name || entity.name);
+    ctx.font = starFont(labelSize, selected || hover > 0.5 ? 700 : 600);
+    ctx.textAlign = labelRight ? 'left' : 'right';
+    ctx.textBaseline = 'middle';
+    if (hover > 0.2 || selected) {
+      const metrics = ctx.measureText(labelText);
+      const paddingX = 7;
+      const boxWidth = metrics.width + paddingX * 2;
+      const boxHeight = labelSize + 8;
+      const boxX = labelRight ? labelX - paddingX : labelX - boxWidth + paddingX;
+      const boxY = labelY - boxHeight / 2;
+      ctx.fillStyle = 'rgba(4,15,28,.8)';
+      ctx.strokeStyle = approved
+        ? 'rgba(255,213,111,.42)' : 'rgba(127,179,234,.32)';
+      ctx.lineWidth = 1;
+      starRoundRect(ctx, boxX, boxY, boxWidth, boxHeight, 5);
+      ctx.fill();
+      ctx.stroke();
+    }
+    ctx.lineWidth = Math.max(2.2, labelSize * 0.2);
+    ctx.strokeStyle = 'rgba(3,11,21,.86)';
+    ctx.strokeText(labelText, labelX, labelY);
+    ctx.fillStyle = approved ? '#ffe6a8' : (hover > 0.25 ? '#ffffff' : '#d6e5f8');
+    ctx.fillText(labelText, labelX, labelY);
+    if (selected || hover > 0.45) {
+      ctx.strokeStyle = approved ? 'rgba(255,225,145,.9)' : 'rgba(160,211,255,.9)';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.arc(entity.sx, entity.sy, radius * 2.4, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+  function drawStarLens(ctx, now) {
+    if (!starmapPointer.active) return;
+    const active = starmapHovered
+      ? starmapEntities.get(starmapHovered) : null;
+    const radius = active ? 78 : 58;
+    const pulse = 1 + 0.035 * Math.sin(now * 0.002);
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    const ring = ctx.createRadialGradient(
+      starmapPointer.x, starmapPointer.y, radius * 0.55,
+      starmapPointer.x, starmapPointer.y, radius * 1.25
+    );
+    ring.addColorStop(0, 'rgba(100,192,242,.075)');
+    ring.addColorStop(0.72, 'rgba(100,192,242,.03)');
+    ring.addColorStop(1, 'rgba(100,192,242,0)');
+    ctx.fillStyle = ring;
+    ctx.beginPath();
+    ctx.arc(
+      starmapPointer.x, starmapPointer.y, radius * 1.25 * pulse,
+      0, Math.PI * 2
+    );
+    ctx.fill();
+    ctx.strokeStyle = active
+      ? 'rgba(189,225,255,.38)' : 'rgba(120,190,230,.18)';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([2, 6]);
+    ctx.lineDashOffset = -now * 0.006;
+    ctx.beginPath();
+    ctx.arc(starmapPointer.x, starmapPointer.y, radius * pulse, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    starmapRipples = starmapRipples.filter((ripple) => now - ripple.started < 1300);
+    starmapRipples.forEach((ripple) => {
+      const progress = (now - ripple.started) / 1300;
+      const ringRadius = 12 + progress * 92;
+      ctx.strokeStyle = 'rgba(126,200,246,' + (0.16 * (1 - progress)).toFixed(3) + ')';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.arc(ripple.x, ripple.y, ringRadius, 0, Math.PI * 2);
+      ctx.stroke();
+    });
+    ctx.restore();
+  }
+  function initStarMap() {
+    if (starmapBound) return;
+    const canvas = $('home-starmap-canvas');
+    const stage = $('starmap-stage');
+    if (!canvas || !stage) return;
+    starmapBound = true;
+    starmapCanvas = canvas;
+    starmapCtx = canvas.getContext('2d');
+    activeHomeView = 'map';
+    setHomeView(activeHomeView);
+    syncGalleryInsets();
+    resizeStarCanvas(true);
+    startStarMapLoop();
+
+    document.querySelectorAll('[data-home-view]').forEach((button) => {
+      button.addEventListener('click', () => setHomeView(button.dataset.homeView));
+    });
+    document.querySelectorAll('[data-starmap-zoom]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const action = button.dataset.starmapZoom;
+        hideStarTooltip();
+        if (action === 'reset') {
+          animateStarCamera(Object.assign({}, starmapHomeCamera));
+        } else if (action === 'in') {
+          zoomStarAt({ x: starmapWidth / 2, y: starmapHeight / 2 }, 1.22);
+        } else {
+          zoomStarAt({ x: starmapWidth / 2, y: starmapHeight / 2 }, 0.82);
+        }
+      });
+    });
+    const detail = $('starmap-detail');
+    if (detail) {
+      detail.addEventListener('click', (event) => {
+        if (event.target.closest('[data-detail-close]')) {
+          clearStarSelection();
+          return;
+        }
+        const teacherButton = event.target.closest('[data-star-teacher]');
+        if (teacherButton) {
+          selectStarKey(starTeacherKey(teacherButton.dataset.starTeacher), true);
+          return;
+        }
+        const deptButton = event.target.closest('[data-star-dept-filter]');
+        if (deptButton) {
+          activeDepartment = deptButton.dataset.starDeptFilter || '';
+          renderHomeCards(lastTeachersPayload);
+        }
+      });
+    }
+
+    canvas.addEventListener('pointerdown', (event) => {
+      if (event.button !== 0) return;
+      starmapCameraTween = null;
+      hideStarTooltip();
+      const point = starCanvasPoint(event);
+      starmapDrag = {
+        startX: point.x, startY: point.y,
+        lastX: point.x, lastY: point.y, moved: false,
+      };
+      starmapPointer = { x: point.x, y: point.y, active: true };
+      canvas.classList.add('is-dragging');
+      if (canvas.setPointerCapture) {
+        try { canvas.setPointerCapture(event.pointerId); } catch (err) { /* ignore */ }
+      }
+    });
+    canvas.addEventListener('pointermove', (event) => {
+      const point = starCanvasPoint(event);
+      starmapPointer = { x: point.x, y: point.y, active: true };
+      if (starmapDrag) {
+        const dx = point.x - starmapDrag.lastX;
+        const dy = point.y - starmapDrag.lastY;
+        if (Math.hypot(
+          point.x - starmapDrag.startX, point.y - starmapDrag.startY
+        ) > 4) {
+          starmapDrag.moved = true;
+        }
+        if (starmapDrag.moved) {
+          starmapCamera.x += dx;
+          starmapCamera.y += dy;
+          event.preventDefault();
+        }
+        starmapDrag.lastX = point.x;
+        starmapDrag.lastY = point.y;
+        return;
+      }
+      const now = performance.now();
+      const moved = Math.hypot(
+        point.x - starmapLastPointer.x, point.y - starmapLastPointer.y
+      );
+      if (moved > 10 && now - starmapLastRipple > 110) {
+        starmapRipples.push({ x: point.x, y: point.y, started: now });
+        if (starmapRipples.length > 6) starmapRipples.shift();
+        starmapLastRipple = now;
+      }
+      starmapLastPointer = { x: point.x, y: point.y };
+    });
+    const finishDrag = () => {
+      if (!starmapDrag) return;
+      if (starmapDrag.moved) starmapSuppressClick = Date.now() + 300;
+      starmapDrag = null;
+      canvas.classList.remove('is-dragging');
+    };
+    canvas.addEventListener('pointerup', finishDrag);
+    canvas.addEventListener('pointercancel', finishDrag);
+    canvas.addEventListener('pointerleave', () => {
+      starmapPointer.active = false;
+      hideStarTooltip();
+    });
+    canvas.addEventListener('click', (event) => {
+      if (Date.now() < starmapSuppressClick) return;
+      const point = starCanvasPoint(event);
+      const node = findStarNodeAt(point.x, point.y);
+      if (node) selectStarKey(node.key, true);
+      else clearStarSelection();
+    });
+    canvas.addEventListener('dblclick', (event) => {
+      const point = starCanvasPoint(event);
+      const node = findStarNodeAt(point.x, point.y);
+      if (!node || node.type !== 'teacher') return;
+      const teacher = teacherForStar(node);
+      if (teacher && teacher.homepage_url) {
+        window.open(withToken(teacher.homepage_url), '_blank', 'noopener');
+      }
+    });
+    canvas.addEventListener('wheel', (event) => {
+      event.preventDefault();
+      const point = starCanvasPoint(event);
+      hideStarTooltip();
+      zoomStarAt(point, event.deltaY < 0 ? 1.1 : 0.91);
+    }, { passive: false });
+    window.addEventListener('resize', () => {
+      syncGalleryInsets();
+      resizeStarCanvas(false);
+    });
+    if (window.ResizeObserver) {
+      const observer = new ResizeObserver(() => {
+        resizeStarCanvas(false);
+      });
+      observer.observe(stage);
+    }
+    window.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') {
+        clearStarSelection();
+        hideStarTooltip();
+      }
+    });
+  }
+
   function renderHomeCards(payload) {
     if (!$('home-grid')) return;
     const teachers = payload.teachers || [];
@@ -2148,12 +3669,21 @@ __PAGE_CONTENT__
       ].join(' ').toLowerCase();
       return haystack.indexOf(query) >= 0;
     });
-    const visible = matched.filter(
+    const approvalMatched = matched.filter((t) => {
+      if (!activeApproval) return true;
+      return activeApproval === 'approved' ? !!t.approved : !t.approved;
+    });
+    const visible = approvalMatched.filter(
       (t) => !activeDepartment || departmentOf(t) === activeDepartment
     );
     const hint = ['共 ' + teachers.length + ' 位导师', departments.length + ' 个院系',
       '主页 ' + builtCount + ' 个'];
-    if (query || activeDepartment) hint.push('筛选出 ' + visible.length + ' 位');
+    if (activeApproval) {
+      hint.push(activeApproval === 'approved' ? '仅已通过' : '仅未通过');
+    }
+    if (query || activeDepartment || activeApproval) {
+      hint.push('筛选出 ' + visible.length + ' 位');
+    }
     $('home-hint').textContent = teachers.length ? hint.join(' · ') : '暂无导师数据';
 
     const filters = $('home-filters');
@@ -2162,6 +3692,12 @@ __PAGE_CONTENT__
       + ' aria-pressed="' + (activeDepartment === value ? 'true' : 'false') + '"'
       + (color ? ' style="--chip:' + color + '"' : '') + '>'
       + (color ? '<span class="swatch"></span>' : '')
+      + '<span>' + esc(label) + '</span><span class="n">' + count + '</span>'
+      + '</button>'
+    );
+    const approvalChip = (label, count, value) => (
+      '<button type="button" class="home-chip" data-approval="' + esc(value) + '"'
+      + ' aria-pressed="' + (activeApproval === value ? 'true' : 'false') + '">'
       + '<span>' + esc(label) + '</span><span class="n">' + count + '</span>'
       + '</button>'
     );
@@ -2175,23 +3711,35 @@ __PAGE_CONTENT__
       return a.localeCompare(b, 'zh-Hans-CN');
     });
     filters.innerHTML = teachers.length
-      ? (chip('全部', teachers.length, '', '')
+      ? (
+        approvalChip('全部状态', teachers.length, '')
+        + approvalChip('已通过', approvedCount, 'approved')
+        + approvalChip('未通过', teachers.length - approvedCount, 'pending')
+        + '<span class="home-filter-divider" aria-hidden="true"></span>'
+        + chip('全部', teachers.length, '', '')
         + orderedDepartments.map((department) => chip(
           department, departmentCounts.get(department) || 0, department,
           departmentColor(department)
-        )).join(''))
+        )).join('')
+      )
       : '';
 
     const grid = $('home-grid');
     if (!teachers.length) {
+      renderStarMap([], []);
       grid.innerHTML = '<div class="home-empty">暂无导师数据。上传教师提交包并生成报告后，可在这里生成个人主页。</div>';
       return;
     }
+    renderStarMap(teachers, visible);
     if (!visible.length) {
       let message;
       if (activeDepartment) {
         message = '“' + esc(activeDepartment) + '”下没有匹配的导师。'
-          + (query ? '试试清空搜索，或切换到“全部”。' : '换一个院系看看。');
+          + (query || activeApproval ? '试试清空搜索或切换筛选条件。' : '换一个院系看看。');
+      } else if (activeApproval) {
+        message = activeApproval === 'approved'
+          ? '当前没有已通过的导师。'
+          : '当前没有未通过的导师。';
       } else {
         message = '没有匹配“' + esc(query) + '”的导师。';
       }
@@ -2344,6 +3892,11 @@ __PAGE_CONTENT__
       const body = $('teacher-body');
       if (body) body.innerHTML = '<tr><td colspan="6" class="empty">' + esc(err.message) + '</td></tr>';
       if (homeHint) homeHint.textContent = '加载失败';
+      const loading = $('starmap-loading');
+      if (loading) {
+        loading.hidden = false;
+        loading.textContent = '星图加载失败：' + err.message;
+      }
     }
   }
 
@@ -2354,6 +3907,12 @@ __PAGE_CONTENT__
   const homeFilters = $('home-filters');
   if (homeFilters) {
     homeFilters.addEventListener('click', (event) => {
+      const approval = event.target.closest('[data-approval]');
+      if (approval) {
+        activeApproval = approval.dataset.approval || '';
+        renderHomeCards(lastTeachersPayload);
+        return;
+      }
       const chip = event.target.closest('[data-dept]');
       if (!chip) return;
       activeDepartment = chip.dataset.dept || '';
@@ -2475,6 +4034,7 @@ __PAGE_CONTENT__
   const hasQueue = !!$('queue-body');
   const hasPending = !!$('pending-wrap');
 
+  if (hasGallery) initStarMap();
   if (hasUpload) applyMode();
   if (hasGallery || hasTeacherTable) loadTeachers();
   if (!IS_REVIEWER && hasQueue) {
@@ -2502,7 +4062,9 @@ font-family:"Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans SC",sans-serif
 padding:28px 18px}
 .card{width:100%;max-width:420px;background:var(--card);border:1px solid var(--line);
 border-radius:var(--radius);box-shadow:0 18px 48px rgba(20,32,58,.1);overflow:hidden}
-.head{background:#fff;border-bottom:1px solid var(--line);color:var(--ink);padding:26px 28px 22px}
+.login-mark{display:block;width:64px;height:64px;margin:24px 28px 0;border-radius:16px;
+  box-shadow:0 8px 24px rgba(7,21,35,.16)}
+.head{background:#fff;border-bottom:1px solid var(--line);color:var(--ink);padding:18px 28px 22px}
 .head .eyebrow{font-size:11px;letter-spacing:.22em;text-transform:uppercase;color:var(--accent);font-weight:700}
 .head h1{margin:8px 0 4px;font-size:24px;font-family:Georgia,"Noto Serif SC",serif}
 .head p{margin:0;color:var(--muted);font-size:13px}
@@ -2534,12 +4096,18 @@ _LOGIN_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/site.webmanifest">
+<meta name="theme-color" content="#071523">
 <meta name="referrer" content="same-origin">
 <title>登录 · Check-Mentor</title>
 <style>__CSS__</style>
 </head>
 <body>
 <main class="card">
+  <img class="login-mark" src="/assets/logo-mark.svg" alt="Check-Mentor">
   <header class="head">
     <div class="eyebrow">CHECK-MENTOR · ACCESS CONTROL</div>
     <h1>登录以继续</h1>
@@ -2636,6 +4204,7 @@ def _site_nav(
     items.append(("/review", "审核", "review", False))
     if is_admin:
         items.append(("/admin/users", "用户管理", "users", False))
+        items.append(("/admin/activity", "使用审计", "activity", False))
     items.append((GITHUB_URL, "GitHub", "", True))
     links: list[str] = []
     for href, label, key, external in items:
@@ -2715,6 +4284,9 @@ border-radius:18px;padding:clamp(20px,5vw,52px);box-shadow:0 10px 30px rgba(20,3
 def _markdown_report_html(text: str) -> str:
     """把报告 Markdown 渲染为安全的 HTML（保留脚注）。"""
     safe_text = str(text or "").replace("<", "&lt;").replace(">", "&gt;")
+    # 行首的 “>” 是 Markdown 引用标记；转义 HTML 时补回，避免引用被
+    # 当成普通文本（HTML 标签仍因 “<” 被转义而无法注入）。
+    safe_text = re.sub(r"(?m)^(\s*)&gt;", r"\1>", safe_text)
     try:
         import markdown as markdown_lib
 
@@ -2724,6 +4296,251 @@ def _markdown_report_html(text: str) -> str:
         )
     except Exception:
         return f"<pre>{html.escape(safe_text)}</pre>"
+
+
+_MD_BLOCK_START_RE = re.compile(
+    r"^(?:#{1,6}\s+|[-*+]\s+|\d+[.)]\s+|>\s*|```|~~~)"
+)
+_MD_LIST_ITEM_RE = re.compile(r"^([-*+]|\d+[.)])\s+")
+_MD_FOOTNOTE_DEF_RE = re.compile(r"^\[\^([^\]]+)\]:")
+_MD_HR_RE = re.compile(r"^(?:-\s*){3,}$|^(?:\*\s*){3,}$|^(?:_\s*){3,}$")
+
+
+def _markdown_source_blocks(text: str) -> list[dict[str, Any]]:
+    """把报告 Markdown 切成顶层块，并记录每块的源码起止行。
+
+    行号从 0 开始。这里只服务于编辑器预览的源码映射；不追求完整解析
+    Markdown，只需保证标题、段落、列表、表格、引用、代码块和脚注的
+    起始行准确。
+    """
+    lines = str(text or "").replace("\r\n", "\n").split("\n")
+    blocks: list[dict[str, Any]] = []
+    total = len(lines)
+    index = 0
+
+    def push(kind: str, start: int, end: int, **extra: Any) -> None:
+        blocks.append(
+            {"kind": kind, "start": start, "end": max(start, end), **extra}
+        )
+
+    def starts_block(line: str, *, allow_table: bool = True) -> bool:
+        stripped = line.strip()
+        if not stripped:
+            return True
+        if _MD_BLOCK_START_RE.match(stripped):
+            return True
+        if _MD_FOOTNOTE_DEF_RE.match(stripped):
+            return True
+        if _MD_HR_RE.match(stripped):
+            return True
+        if allow_table and "|" in stripped:
+            return True
+        return False
+
+    while index < total:
+        raw = lines[index]
+        stripped = raw.strip()
+        if not stripped:
+            index += 1
+            continue
+        if stripped.startswith("<!--"):
+            while index < total and "-->" not in lines[index]:
+                index += 1
+            index += 1
+            continue
+
+        fence = re.match(r"^(```|~~~)", stripped)
+        if fence:
+            start = index
+            marker = fence.group(1)
+            index += 1
+            while index < total and not lines[index].strip().startswith(marker):
+                index += 1
+            end = index if index < total else total - 1
+            index += 1 if index < total else 0
+            push("code", start, end)
+            continue
+
+        heading = re.match(r"^(#{1,6})\s+(.*)$", stripped)
+        if heading:
+            push(
+                "heading",
+                index,
+                index,
+                tag=f"h{len(heading.group(1))}",
+                text=heading.group(2).strip(),
+            )
+            index += 1
+            continue
+
+        if _MD_HR_RE.match(stripped):
+            push("hr", index, index)
+            index += 1
+            continue
+
+        footnote = _MD_FOOTNOTE_DEF_RE.match(stripped)
+        if footnote:
+            label = footnote.group(1)
+            start = index
+            index += 1
+            while (
+                index < total
+                and lines[index].strip()
+                and not _MD_FOOTNOTE_DEF_RE.match(lines[index].strip())
+            ):
+                index += 1
+            push("footnote", start, index - 1, label=label)
+            continue
+
+        if (
+            "|" in stripped
+            and index + 1 < total
+            and re.match(r"^\s*\|?\s*:?-{2,}", lines[index + 1].strip())
+        ):
+            start = index
+            index += 1
+            while index < total and lines[index].strip() and "|" in lines[index]:
+                index += 1
+            push("table", start, index - 1)
+            continue
+
+        if stripped.startswith(">"):
+            start = index
+            index += 1
+            while index < total and lines[index].strip():
+                index += 1
+            push("blockquote", start, index - 1)
+            continue
+
+        if _MD_LIST_ITEM_RE.match(stripped):
+            start = index
+            index += 1
+            while index < total:
+                current = lines[index]
+                current_stripped = current.strip()
+                if not current_stripped:
+                    lookahead = index + 1
+                    while lookahead < total and not lines[lookahead].strip():
+                        lookahead += 1
+                    if lookahead < total and (
+                        _MD_LIST_ITEM_RE.match(lines[lookahead].strip())
+                        or re.match(r"^\s{2,}", lines[lookahead])
+                    ):
+                        index = lookahead
+                        continue
+                    break
+                if _MD_LIST_ITEM_RE.match(current_stripped) or re.match(
+                    r"^\s{2,}", current
+                ):
+                    index += 1
+                    continue
+                break
+            push("list", start, index - 1)
+            continue
+
+        start = index
+        index += 1
+        while index < total:
+            if not lines[index].strip():
+                break
+            if starts_block(lines[index], allow_table=False):
+                break
+            index += 1
+        push("paragraph", start, index - 1)
+
+    return blocks
+
+
+def _markdown_block_matches_element(block: dict[str, Any], element: Any) -> bool:
+    tag = str(getattr(element, "name", "") or "").lower()
+    kind = block.get("kind")
+    if kind == "heading":
+        return tag == block.get("tag")
+    if kind == "paragraph":
+        return tag == "p"
+    if kind == "list":
+        return tag in ("ul", "ol")
+    if kind == "table":
+        return tag == "table"
+    if kind == "blockquote":
+        return tag == "blockquote"
+    if kind == "code":
+        return tag == "pre"
+    if kind == "hr":
+        return tag == "hr"
+    return False
+
+
+def _markdown_preview_html(text: str) -> str:
+    """渲染 Markdown 预览，并给每个顶层块写入源码行号。
+
+    Python-Markdown 会把脚注放到文末；编辑器里把它移到“参考文献”标题之后，
+    使预览顺序与源码一致，便于滚动同步和双向定位。
+    """
+    rendered = _markdown_report_html(text)
+    blocks = _markdown_source_blocks(text)
+    if not blocks:
+        return rendered
+    try:
+        from bs4 import BeautifulSoup
+    except Exception:
+        return rendered
+    soup = BeautifulSoup(rendered, "html.parser")
+
+    footnote_divs = soup.find_all("div", class_="footnote")
+    if footnote_divs:
+        reference_heading = None
+        for heading in soup.find_all(["h1", "h2", "h3", "h4", "h5", "h6"]):
+            heading_text = heading.get_text(" ", strip=True)
+            if re.search(r"参考文献|references", heading_text, re.I):
+                reference_heading = heading
+                break
+        if reference_heading is not None:
+            cursor = reference_heading
+            for div in footnote_divs:
+                div.extract()
+                cursor.insert_after(div)
+                cursor = div
+
+    footnote_blocks = [b for b in blocks if b.get("kind") == "footnote"]
+    normal_blocks = [b for b in blocks if b.get("kind") != "footnote"]
+    footnote_by_label = {
+        str(block.get("label") or ""): block for block in footnote_blocks
+    }
+
+    pointer = 0
+    for element in [
+        child for child in soup.contents if getattr(child, "name", None)
+    ]:
+        classes = element.get("class") or []
+        if element.name == "div" and "footnote" in classes:
+            if footnote_blocks:
+                element["data-src-start"] = str(footnote_blocks[0]["start"])
+                element["data-src-end"] = str(footnote_blocks[-1]["end"])
+            for item in element.find_all("li"):
+                item_id = str(item.get("id") or "")
+                label = item_id[3:] if item_id.startswith("fn:") else ""
+                block = footnote_by_label.get(label)
+                if block is None:
+                    continue
+                item["data-src-start"] = str(block["start"])
+                item["data-src-end"] = str(block["end"])
+                item["data-src-nested"] = "1"
+            continue
+
+        match = pointer
+        while match < len(normal_blocks) and not _markdown_block_matches_element(
+            normal_blocks[match], element
+        ):
+            match += 1
+        if match >= len(normal_blocks):
+            continue
+        block = normal_blocks[match]
+        element["data-src-start"] = str(block["start"])
+        element["data-src-end"] = str(block["end"])
+        pointer = match + 1
+
+    return str(soup)
 
 
 def _current_author(request: Request) -> str:
@@ -2838,7 +4655,8 @@ a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
 .ed-toolbar .sep{width:1px;height:20px;background:var(--line);margin:0 4px}
 #editor{flex:1;min-height:0;width:100%;border:0;resize:none;padding:20px 22px;
   font:13.5px/1.8 ui-monospace,"SFMono-Regular",Consolas,"Liberation Mono",monospace;
-  color:#1c2738;background:#fff;outline:none;tab-size:2}
+  color:#1c2738;background:#fff;outline:none;tab-size:2;scrollbar-gutter:stable;
+  white-space:pre-wrap;overflow-wrap:break-word}
 .ed-status{display:flex;align-items:center;justify-content:space-between;gap:12px;
   padding:7px 14px;border-top:1px solid var(--line);background:#fafbfd;
   color:var(--muted);font-size:11.5px}
@@ -2864,6 +4682,13 @@ a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
 .ed-preview a{color:var(--accent)}
 .ed-preview .footnote{border-top:1px solid var(--line);margin-top:28px;padding-top:10px;
   font-size:12px;color:var(--muted)}
+.ed-preview [data-src-start]{cursor:pointer;border-radius:4px;
+  transition:background .12s ease, box-shadow .12s ease}
+.ed-preview [data-src-start]:hover{background:#f2f7ff}
+.ed-preview [data-src-start].src-active{background:#fff8dc;
+  box-shadow:inset 3px 0 0 #d5a31d}
+.ed-preview .footnote li[data-src-start]{padding:2px 5px;margin-left:-5px}
+.ed-preview-head .sync-hint{color:#6b7b90;font-weight:500;font-size:11px}
 .ai-sidebar{display:flex;flex-direction:column;min-width:0;min-height:0;
   background:#fff;border-left:1px solid var(--line)}
 .ai-head{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;
@@ -2898,6 +4723,34 @@ a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
 .ai-compose .row{display:flex;justify-content:space-between;align-items:center;
   gap:8px;margin-top:7px}
 .ai-status{font-size:11px;color:var(--muted);line-height:1.4}
+.ai-head h2{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.ai-live{display:inline-flex;align-items:center;gap:5px;padding:2px 7px;
+  border:1px solid #d6e2ee;border-radius:999px;background:var(--accent-soft);
+  color:var(--accent);font-size:10.5px;font-weight:600;letter-spacing:0}
+.ai-live[hidden]{display:none}
+.spinner{display:inline-block;width:10px;height:10px;border:2px solid rgba(31,78,121,.2);
+  border-top-color:var(--accent);border-radius:50%;animation:ai-spin .8s linear infinite;
+  flex:0 0 auto}
+.btn .spinner{border-color:rgba(255,255,255,.35);border-top-color:#fff}
+.ai-sidebar.is-busy .ai-head{background:linear-gradient(90deg,#fff,#f5f9ff)}
+.ai-sidebar.is-busy .ai-compose textarea{background:#f8fafc;color:var(--muted)}
+.ai-thinking-title{font-weight:600;color:var(--ink);margin:2px 0 8px}
+.ai-typing{display:flex;align-items:center;gap:4px;margin:0 0 7px}
+.ai-typing span{width:5px;height:5px;border-radius:50%;background:var(--accent);
+  animation:ai-bounce 1.1s ease-in-out infinite}
+.ai-typing span:nth-child(2){animation-delay:.14s}
+.ai-typing span:nth-child(3){animation-delay:.28s}
+.ai-progress{height:3px;border-radius:999px;background:#e8eef7;overflow:hidden;margin:2px 0 7px}
+.ai-progress i{display:block;width:34%;height:100%;border-radius:999px;
+  background:linear-gradient(90deg,#7fa6d4,var(--accent));
+  animation:ai-progress 1.35s ease-in-out infinite}
+.ai-elapsed{font-size:11px;color:var(--muted);line-height:1.5}
+@keyframes ai-spin{to{transform:rotate(360deg)}}
+@keyframes ai-bounce{0%,80%,100%{transform:translateY(0);opacity:.45}40%{transform:translateY(-3px);opacity:1}}
+@keyframes ai-progress{0%{transform:translateX(-120%)}100%{transform:translateX(360%)}}
+@media (prefers-reduced-motion:reduce){
+  .spinner,.ai-typing span,.ai-progress i{animation:none}
+}
 @media(max-width:1350px){
   .ed-main{grid-template-columns:260px minmax(0,1fr) minmax(0,1fr);
     grid-template-rows:minmax(0,1fr) 300px}
@@ -2932,6 +4785,11 @@ _EDITOR_HTML = r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/site.webmanifest">
+<meta name="theme-color" content="#071523">
 <meta name="csrf-token" content="__CSRF__">
 <title>编辑报告 · __TEACHER_TEXT__</title>
 <style>__CSS__</style>
@@ -2978,14 +4836,14 @@ _EDITOR_HTML = r"""<!doctype html>
     </div>
   </section>
   <section class="ed-preview-pane">
-    <div class="ed-preview-head"><span>实时预览</span><span>服务端 Markdown 渲染</span></div>
+    <div class="ed-preview-head"><span>实时预览</span><span class="sync-hint" id="preview-sync">滚动同步 · 点击段落可定位源码</span></div>
     <div class="ed-preview" id="preview">__PREVIEW_HTML__</div>
   </section>
   <aside class="ai-sidebar" aria-label="AI 协同修改">
     <div class="ai-head">
       <div>
-        <h2>AI 协同修改</h2>
-        <span class="ai-context">已载入教师 Skill 材料 · 修改不会自动保存</span>
+        <h2>AI 协同修改 <span class="ai-live" id="ai-live" hidden><span class="spinner" aria-hidden="true"></span><span id="ai-live-text">生成中</span></span></h2>
+        <span class="ai-context">已载入教师 Skill 材料 · 模型：__AI_EDIT_MODEL__ · 修改不会自动保存</span>
       </div>
       <button class="btn ghost small" id="ai-clear" type="button">清空</button>
     </div>
@@ -3021,6 +4879,12 @@ _EDITOR_HTML = r"""<!doctype html>
   let dirty = false;
   let previewTimer = 0;
   let pendingKind = 'edit';
+  let lineTops = [0];
+  let anchors = [];
+  let activePreviewEl = null;
+  let syncOwner = '';
+  let syncReleaseTimer = 0;
+  let measureTimer = 0;
 
   function headers() {
     return Object.assign(
@@ -3048,25 +4912,236 @@ _EDITOR_HTML = r"""<!doctype html>
     const chars = editor.value.length;
     wordCount.textContent = chars + ' 字符 · ' + editor.value.split(/\n/).length + ' 行';
   }
+  function formatChinaTime(value) {
+    if (!value) return '';
+    const date = new Date(value);
+    if (isNaN(date.getTime())) return String(value);
+    return date.toLocaleString('zh-CN', {
+      timeZone: 'Asia/Shanghai', hour12: false,
+      year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit'
+    });
+  }
   function markDirty() {
     dirty = true;
     setStatus('有未保存修改', 'warn');
     updateCount();
     localStorage.setItem(draftKey, editor.value);
     schedulePreview();
+    scheduleMeasure();
   }
   function schedulePreview() {
     clearTimeout(previewTimer);
     previewTimer = setTimeout(refreshPreview, 350);
   }
+  function scheduleMeasure() {
+    clearTimeout(measureTimer);
+    measureTimer = setTimeout(() => {
+      measureSourceLines();
+      rebuildAnchors();
+    }, 180);
+  }
+  function measureSourceLines() {
+    if (!editor) return;
+    const style = getComputedStyle(editor);
+    const mirror = document.createElement('div');
+    mirror.setAttribute('aria-hidden', 'true');
+    Object.assign(mirror.style, {
+      position: 'absolute', left: '-100000px', top: '0',
+      visibility: 'hidden', pointerEvents: 'none',
+      width: editor.clientWidth + 'px', boxSizing: 'border-box',
+      margin: '0', border: '0', padding: style.padding,
+      font: style.font, fontFamily: style.fontFamily,
+      fontSize: style.fontSize, fontWeight: style.fontWeight,
+      fontStyle: style.fontStyle, lineHeight: style.lineHeight,
+      letterSpacing: style.letterSpacing, whiteSpace: 'pre-wrap',
+      overflowWrap: 'break-word', wordBreak: 'break-word'
+    });
+    const rows = editor.value.split('\n');
+    const fragment = document.createDocumentFragment();
+    rows.forEach((line) => {
+      const row = document.createElement('div');
+      row.style.whiteSpace = 'pre-wrap';
+      row.style.overflowWrap = 'break-word';
+      row.style.wordBreak = 'break-word';
+      row.style.minHeight = style.lineHeight;
+      row.textContent = line || '\u200b';
+      fragment.appendChild(row);
+    });
+    mirror.appendChild(fragment);
+    document.body.appendChild(mirror);
+    const tops = Array.from(mirror.children).map((row) => row.offsetTop);
+    const base = tops.length ? tops[0] : 0;
+    lineTops = tops.map((top) => Math.max(0, top - base));
+    if (!lineTops.length) lineTops = [0];
+    mirror.remove();
+  }
+  function currentLineHeight() {
+    const value = parseFloat(getComputedStyle(editor).lineHeight);
+    return Number.isFinite(value) && value > 0 ? value : 24;
+  }
+  function lineTopFor(line) {
+    if (!lineTops.length) return 0;
+    if (line <= 0) return 0;
+    const last = lineTops.length - 1;
+    if (line >= last) return lineTops[last];
+    const base = Math.floor(line);
+    return lineTops[base]
+      + (line - base) * (lineTops[base + 1] - lineTops[base]);
+  }
+  function sourceLineAtScroll() {
+    if (lineTops.length < 2) return 0;
+    const y = Math.max(0, editor.scrollTop);
+    if (y <= lineTops[0]) return 0;
+    if (y >= lineTops[lineTops.length - 1]) return lineTops.length - 1;
+    let low = 0;
+    let high = lineTops.length - 1;
+    while (low + 1 < high) {
+      const mid = (low + high) >> 1;
+      if (lineTops[mid] <= y) low = mid;
+      else high = mid;
+    }
+    const span = lineTops[high] - lineTops[low];
+    return low + (span > 0 ? (y - lineTops[low]) / span : 0);
+  }
+  function currentCursorLine() {
+    const before = editor.value.slice(0, editor.selectionStart || 0);
+    return (before.match(/\n/g) || []).length;
+  }
+  function offsetForLine(line) {
+    if (line <= 0) return 0;
+    let offset = 0;
+    for (let index = 0; index < line; index += 1) {
+      const next = editor.value.indexOf('\n', offset);
+      if (next < 0) return editor.value.length;
+      offset = next + 1;
+    }
+    return offset;
+  }
+  function rebuildAnchors() {
+    if (!preview) return;
+    const rect = preview.getBoundingClientRect();
+    const measured = Array.from(preview.children)
+      .filter((el) => el.dataset && el.dataset.srcStart !== undefined)
+      .map((el) => ({
+        el: el,
+        line: Number(el.dataset.srcStart),
+        end: Number(el.dataset.srcEnd),
+        top: el.getBoundingClientRect().top - rect.top + preview.scrollTop
+      }))
+      .filter((item) => Number.isFinite(item.line))
+      .sort((a, b) => a.top - b.top);
+    let lastLine = -1;
+    anchors = measured.filter((item) => {
+      if (item.line < lastLine) return false;
+      lastLine = item.line;
+      return true;
+    });
+    anchors.forEach((item) => {
+      if (!item.el.title) item.el.title = '源码第 ' + (item.line + 1) + ' 行';
+    });
+  }
+  function anchorForLine(line) {
+    if (!anchors.length) return null;
+    let candidate = anchors[0];
+    for (const item of anchors) {
+      if (item.line <= line) candidate = item;
+      else break;
+    }
+    return candidate;
+  }
+  function previewTopForLine(line) {
+    if (!anchors.length) return 0;
+    let previous = null;
+    let next = null;
+    for (const item of anchors) {
+      if (item.line <= line) previous = item;
+      else { next = item; break; }
+    }
+    const max = Math.max(0, preview.scrollHeight - preview.clientHeight);
+    if (!next) {
+      return previous ? Math.min(previous.top, max) : max;
+    }
+    if (!previous) return 0;
+    const span = next.line - previous.line;
+    const ratio = span > 0
+      ? Math.max(0, Math.min(1, (line - previous.line) / span)) : 0;
+    return previous.top + ratio * (next.top - previous.top);
+  }
+  function lineForPreviewTop() {
+    if (!anchors.length) return 0;
+    const y = Math.max(0, preview.scrollTop);
+    if (y <= anchors[0].top) return anchors[0].line;
+    let previous = anchors[0];
+    let next = null;
+    for (const item of anchors) {
+      if (item.top <= y) previous = item;
+      else { next = item; break; }
+    }
+    if (!next) {
+      return Number.isFinite(previous.end) ? previous.end : previous.line;
+    }
+    const span = next.top - previous.top;
+    const ratio = span > 0 ? (y - previous.top) / span : 0;
+    return previous.line + ratio * (next.line - previous.line);
+  }
+  function beginSync(owner) {
+    if (syncOwner && syncOwner !== owner) return false;
+    syncOwner = owner;
+    clearTimeout(syncReleaseTimer);
+    syncReleaseTimer = setTimeout(() => { syncOwner = ''; }, 80);
+    return true;
+  }
+  function highlightPreviewAtLine(line) {
+    const item = anchorForLine(line);
+    if (!item) return;
+    if (item.el !== activePreviewEl) {
+      if (activePreviewEl) activePreviewEl.classList.remove('src-active');
+      activePreviewEl = item.el;
+      activePreviewEl.classList.add('src-active');
+    }
+  }
+  function syncPreviewFromSource() {
+    if (!beginSync('source')) return;
+    const line = sourceLineAtScroll();
+    const max = Math.max(0, preview.scrollHeight - preview.clientHeight);
+    preview.scrollTop = Math.max(0, Math.min(max, previewTopForLine(line)));
+    highlightPreviewAtLine(line);
+  }
+  function syncSourceFromPreview() {
+    if (!beginSync('preview')) return;
+    const line = lineForPreviewTop();
+    const max = Math.max(0, editor.scrollHeight - editor.clientHeight);
+    editor.scrollTop = Math.max(0, Math.min(max, lineTopFor(line)));
+    highlightPreviewAtLine(line);
+  }
+  function syncPreviewToCursor(scrollToPreview) {
+    if (!anchors.length) return;
+    const line = currentCursorLine();
+    const item = anchorForLine(line);
+    if (!item) return;
+    highlightPreviewAtLine(line);
+    if (!scrollToPreview) return;
+    if (!beginSync('source')) return;
+    const max = Math.max(0, preview.scrollHeight - preview.clientHeight);
+    preview.scrollTop = Math.max(0, Math.min(max, item.top - 10));
+  }
   async function refreshPreview() {
-    if (!editor.value.trim()) { preview.innerHTML = ''; return; }
+    if (!editor.value.trim()) {
+      preview.innerHTML = '';
+      anchors = [];
+      return;
+    }
     try {
       const data = await api('/api/reports/' + encodeURIComponent(teacher) + '/preview', {
         method: 'POST', headers: headers(),
         body: JSON.stringify({ content: editor.value })
       });
+      const previousTop = preview.scrollTop;
       preview.innerHTML = data.html || '';
+      preview.scrollTop = previousTop;
+      rebuildAnchors();
+      syncPreviewToCursor(false);
     } catch (err) {
       preview.innerHTML = '<p style="color:#a12a2a">预览失败：' + esc(err.message) + '</p>';
     }
@@ -3118,7 +5193,36 @@ _EDITOR_HTML = r"""<!doctype html>
   document.querySelectorAll('[data-fmt]').forEach((btn) => {
     btn.addEventListener('click', () => applyFormat(btn.dataset.fmt));
   });
-  editor.addEventListener('input', markDirty);
+  editor.addEventListener('input', () => {
+    markDirty();
+    syncPreviewToCursor(false);
+  });
+  editor.addEventListener('scroll', syncPreviewFromSource, { passive: true });
+  preview.addEventListener('scroll', syncSourceFromPreview, { passive: true });
+  editor.addEventListener('click', () => syncPreviewToCursor(true));
+  editor.addEventListener('keyup', (event) => {
+    if (/^(Arrow|Home|End|Page)/.test(event.key)) {
+      syncPreviewToCursor(true);
+    }
+  });
+  editor.addEventListener('select', () => syncPreviewToCursor(false));
+  preview.addEventListener('click', (event) => {
+    if (event.target.closest('a')) return;
+    const target = event.target.closest('[data-src-start]');
+    if (!target) return;
+    const start = Number(target.dataset.srcStart);
+    const end = Number(target.dataset.srcEnd);
+    if (!Number.isFinite(start)) return;
+    const lastLine = Number.isFinite(end) ? end : start;
+    const lineStart = offsetForLine(lastLine);
+    const newline = editor.value.indexOf('\n', lineStart);
+    const endOffset = newline >= 0 ? newline : editor.value.length;
+    editor.focus();
+    editor.setSelectionRange(offsetForLine(start), endOffset);
+    const max = Math.max(0, editor.scrollHeight - editor.clientHeight);
+    editor.scrollTop = Math.max(0, Math.min(max, lineTopFor(start) - currentLineHeight()));
+    if (beginSync('preview')) highlightPreviewAtLine(start);
+  });
   editor.addEventListener('keydown', (event) => {
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
       event.preventDefault();
@@ -3161,7 +5265,7 @@ _EDITOR_HTML = r"""<!doctype html>
       pendingKind = 'edit';
       localStorage.removeItem(draftKey);
       $('version-label').textContent = '当前 v' + version;
-      setStatus('已保存为 v' + version + ' · ' + (data.created_at || ''), 'ok');
+      setStatus('已保存为 v' + version + ' · ' + formatChinaTime(data.created_at), 'ok');
     } catch (err) {
       if (err.status === 409) {
         setStatus('保存冲突：报告已被其他人更新，请刷新页面后重试', 'warn');
@@ -3215,10 +5319,24 @@ _EDITOR_HTML = r"""<!doctype html>
     });
   });
 
+  measureSourceLines();
+  rebuildAnchors();
+  syncPreviewToCursor(false);
+  window.addEventListener('resize', scheduleMeasure);
+  if (window.ResizeObserver) {
+    const layoutObserver = new ResizeObserver(scheduleMeasure);
+    layoutObserver.observe(editor);
+    layoutObserver.observe(preview);
+  }
+
   const thread = $('ai-thread');
   const instructionInput = $('ai-instruction');
   const aiStatus = $('ai-status');
   const aiRun = $('ai-run');
+  const aiClear = $('ai-clear');
+  const aiLive = $('ai-live');
+  const aiLiveText = $('ai-live-text');
+  const aiSidebar = document.querySelector('.ai-sidebar');
   const aiHistory = [];
   let aiBusy = false;
 
@@ -3238,6 +5356,73 @@ _EDITOR_HTML = r"""<!doctype html>
     thread.appendChild(message);
     scrollThread();
     return message;
+  }
+  function setAiBusy(busy) {
+    aiBusy = busy;
+    aiRun.disabled = busy;
+    aiClear.disabled = busy;
+    aiSidebar.classList.toggle('is-busy', busy);
+    aiSidebar.setAttribute('aria-busy', busy ? 'true' : 'false');
+    aiLive.hidden = !busy;
+    if (busy) {
+      aiRun.innerHTML = '<span class="spinner" aria-hidden="true"></span>生成中…';
+      aiLiveText.textContent = '生成中 · 0s';
+    } else {
+      aiRun.textContent = '发送';
+      aiLiveText.textContent = '';
+    }
+  }
+  function appendAiThinking() {
+    const message = document.createElement('div');
+    message.className = 'ai-msg assistant ai-thinking';
+    message.setAttribute('role', 'status');
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    meta.textContent = 'AI · 正在生成';
+    const title = document.createElement('div');
+    title.className = 'ai-thinking-title';
+    title.textContent = '正在结合教师 Skill 材料分析并生成修改稿…';
+    const typing = document.createElement('div');
+    typing.className = 'ai-typing';
+    typing.setAttribute('aria-hidden', 'true');
+    for (let index = 0; index < 3; index += 1) {
+      typing.appendChild(document.createElement('span'));
+    }
+    const progress = document.createElement('div');
+    progress.className = 'ai-progress';
+    progress.setAttribute('aria-hidden', 'true');
+    progress.appendChild(document.createElement('i'));
+    const elapsed = document.createElement('div');
+    elapsed.className = 'ai-elapsed';
+    elapsed.textContent = '已用时 0 秒 · 通常需要 10–60 秒';
+    message.appendChild(meta);
+    message.appendChild(title);
+    message.appendChild(typing);
+    message.appendChild(progress);
+    message.appendChild(elapsed);
+    thread.appendChild(message);
+    scrollThread();
+
+    const started = Date.now();
+    const tick = () => {
+      const seconds = Math.max(0, Math.floor((Date.now() - started) / 1000));
+      elapsed.textContent = '已用时 ' + seconds + ' 秒'
+        + (seconds >= 20 ? ' · 模型仍在生成，请耐心等待' : ' · 通常需要 10–60 秒');
+      aiLiveText.textContent = '生成中 · ' + seconds + 's';
+      if (seconds >= 45) {
+        title.textContent = '报告较长，模型仍在处理中…';
+      } else if (seconds >= 15) {
+        title.textContent = '正在生成完整修改稿，请稍候…';
+      }
+    };
+    tick();
+    const timer = setInterval(tick, 1000);
+    return { message: message, timer: timer, started: started };
+  }
+  function finishAiThinking(state) {
+    clearInterval(state.timer);
+    state.message.remove();
+    return Math.max(0, Math.round((Date.now() - state.started) / 1000));
   }
   function renderDiff(container, text) {
     container.textContent = '';
@@ -3265,14 +5450,19 @@ _EDITOR_HTML = r"""<!doctype html>
       container.appendChild(row);
     });
   }
-  function appendAiResult(data) {
+  function appendAiResult(data, elapsedSeconds) {
     const message = document.createElement('div');
     message.className = 'ai-msg assistant';
     const meta = document.createElement('div');
     meta.className = 'meta';
     meta.textContent = 'AI · 修改建议';
     const body = document.createElement('div');
-    body.textContent = '已生成完整修改稿。请检查下面的差异；采用后还需要点击“保存新版本”。';
+    body.textContent = '已生成完整修改稿（用时 ' + elapsedSeconds + ' 秒）。'
+      + (data.usage
+        ? ' 本月 AI 额度：' + data.usage.used
+          + (data.usage.quota ? '/' + data.usage.quota : '（不限）') + '。'
+        : '')
+      + '请检查下面的差异；采用后还需要点击“保存新版本”。';
     const diff = document.createElement('div');
     diff.className = 'diff';
     renderDiff(diff, data.diff);
@@ -3302,12 +5492,12 @@ _EDITOR_HTML = r"""<!doctype html>
   async function sendAi() {
     const instruction = (instructionInput.value || '').trim();
     if (!instruction || aiBusy) return;
-    aiBusy = true;
-    aiRun.disabled = true;
-    aiStatus.textContent = 'AI 正在结合 Skill 材料修改…';
+    setAiBusy(true);
+    aiStatus.textContent = 'AI 正在结合 Skill 材料生成修改稿…';
     appendMessage('user', instruction);
     aiHistory.push({ role: 'user', content: instruction });
     instructionInput.value = '';
+    const thinking = appendAiThinking();
     try {
       const data = await api('/api/reports/' + encodeURIComponent(teacher) + '/ai-edit', {
         method: 'POST', headers: headers(),
@@ -3317,18 +5507,23 @@ _EDITOR_HTML = r"""<!doctype html>
           history: aiHistory.slice(-10)
         })
       });
-      appendAiResult(data);
+      const elapsedSeconds = finishAiThinking(thinking);
+      appendAiResult(data, elapsedSeconds);
       aiHistory.push({
         role: 'assistant',
         content: '已生成修改建议，尚未自动保存。'
       });
-      aiStatus.textContent = '已生成建议，请检查差异后决定是否采用。';
+      aiStatus.textContent = '已生成建议（用时 ' + elapsedSeconds
+        + ' 秒），请检查差异后决定是否采用。';
     } catch (err) {
-      appendMessage('assistant', '生成失败：' + err.message);
-      aiStatus.textContent = '生成失败：' + err.message;
+      const elapsedSeconds = finishAiThinking(thinking);
+      appendMessage(
+        'assistant',
+        '生成失败（等待 ' + elapsedSeconds + ' 秒）：' + err.message
+      );
+      aiStatus.textContent = '生成失败（用时 ' + elapsedSeconds + ' 秒）：' + err.message;
     } finally {
-      aiBusy = false;
-      aiRun.disabled = false;
+      setAiBusy(false);
     }
   }
   aiRun.addEventListener('click', sendAi);
@@ -3338,7 +5533,8 @@ _EDITOR_HTML = r"""<!doctype html>
       sendAi();
     }
   });
-  $('ai-clear').addEventListener('click', () => {
+  aiClear.addEventListener('click', () => {
+    if (aiBusy) return;
     if (!confirm('清空当前 AI 对话？')) return;
     thread.innerHTML = '';
     aiHistory.length = 0;
@@ -3441,9 +5637,8 @@ def _editor_left_sidebar_html(teacher: str, root: Path) -> str:
     )
     source = str(submission.get("source") or "").strip()
     captured = str(submission.get("captured_at") or "").strip()
-    meta_line = " · ".join(
-        bit for bit in (source, captured[:16].replace("T", " ")) if bit
-    )
+    captured_label = format_china_time(captured, fallback="") if captured else ""
+    meta_line = " · ".join(bit for bit in (source, captured_label) if bit)
     return f"""
 <aside class="ed-submission" id="ed-submission" aria-label="教师提交与参考文章">
   <div class="sub-head">
@@ -3491,10 +5686,15 @@ def _editor_page(
         "__USERNAME_JS__": json.dumps(username, ensure_ascii=False),
         "__VERSION__": str(int(version)),
         "__REPORT_ESCAPED__": html.escape(content),
-        "__PREVIEW_HTML__": _markdown_report_html(content),
+        "__PREVIEW_HTML__": _markdown_preview_html(content),
         "__REVIEW_URL__": f"/review/{teacher_url}",
         "__VERSIONS_URL__": f"/report/{teacher_url}/versions",
         "__SKILL_URL__": f"/api/teachers/{teacher_url}/skill",
+        "__AI_EDIT_MODEL__": html.escape(
+            os.getenv("LLM_MODEL_FRONT", "").strip()
+            or os.getenv("LLM_MODEL", "").strip()
+            or "未配置"
+        ),
     }
     for placeholder, value in replacements.items():
         html_text = html_text.replace(placeholder, value)
@@ -3519,7 +5719,7 @@ def _versions_content_html(
         rows.append(
             "<tr>"
             f"<td><b>v{version}</b></td>"
-            f"<td>{html.escape(str(item.get('created_at') or ''))}</td>"
+            f"<td>{html.escape(_short_time(item.get('created_at')))}</td>"
             f"<td>{html.escape(str(item.get('author') or ''))}</td>"
             f"<td>{html.escape(kind_label)}</td>"
             f"<td>{html.escape(str(item.get('message') or '—'))}</td>"
@@ -3689,11 +5889,14 @@ def _users_content_html(users: list[dict[str, Any]]) -> str:
             f"<td>{html.escape(role)}</td>"
             f"<td>{editable}</td>"
             f"<td>{html.escape(status)}</td>"
-            f"<td class=\"muted\">{html.escape(str(user.get('created_at') or ''))}</td>"
+            f"<td class=\"muted\">{html.escape(_short_time(user.get('created_at')))}</td>"
             f"<td><div class=\"actions\">{''.join(actions)}</div></td>"
             "</tr>"
         )
     return f"""
+<div class="actions" style="margin-bottom:14px">
+  <a class="btn ghost small" href="/admin/activity">查看提交更改与 AI 额度</a>
+</div>
 <div class="upload-grid" style="align-items:start">
   <section class="card">
     <h2>新建审核用户</h2>
@@ -3801,6 +6004,187 @@ def _users_content_html(users: list[dict[str, Any]]) -> str:
 """
 
 
+def _admin_activity_content_html(
+    users: list[dict[str, Any]],
+    versions: list[dict[str, Any]],
+    version_summary: dict[str, dict[str, Any]],
+    comment_summary: dict[str, dict[str, Any]],
+    usage_summary: dict[str, dict[str, Any]],
+    recent_usage: list[dict[str, Any]],
+    *,
+    monthly_quota: int,
+    ai_model: str,
+) -> str:
+    month_label = datetime.now(CHINA_TZ).strftime("%Y 年 %m 月")
+
+    def lookup(summary: dict[str, dict[str, Any]], username: str) -> dict[str, Any]:
+        direct = summary.get(username)
+        if direct is not None:
+            return direct
+        lowered = username.lower()
+        for key, value in summary.items():
+            if str(key).lower() == lowered:
+                return value
+        return {}
+
+    user_rows: list[str] = []
+    for user in users:
+        username = str(user.get("username") or "")
+        if user.get("review_only"):
+            role = "只读审核员"
+        elif user.get("can_edit"):
+            role = "审核编辑"
+        else:
+            role = {"admin": "管理员", "user": "用户"}.get(
+                user.get("role") or "", user.get("role") or ""
+            )
+        edits = lookup(version_summary, username)
+        comments = lookup(comment_summary, username)
+        usage = lookup(usage_summary, username)
+        used = int(usage.get("requests") or 0)
+        tokens = int(usage.get("total_tokens") or 0)
+        if monthly_quota:
+            ratio = min(100.0, used * 100.0 / monthly_quota)
+            level = "full" if used >= monthly_quota else ("warn" if ratio >= 80 else "")
+            quota_html = (
+                f'<div class="quota-cell"><b>{used}</b> / {monthly_quota}'
+                f'<div class="quota-bar"><i class="{level}" style="width:{ratio:.1f}%"></i></div>'
+                f'<div class="muted">剩余 {max(0, monthly_quota - used)} 次</div></div>'
+            )
+        else:
+            quota_html = (
+                f'<div class="quota-cell"><b>{used}</b> 次'
+                '<div class="muted">不限额度</div></div>'
+            )
+        disabled = " · 已禁用" if user.get("disabled") else ""
+        user_rows.append(
+            "<tr>"
+            f'<td><div class="teacher">{html.escape(username)}</div>'
+            f'<div class="muted">{html.escape(disabled.lstrip(" ·"))}</div></td>'
+            f"<td>{html.escape(role)}</td>"
+            f'<td>{int(edits.get("versions") or 0)} 个版本'
+            f'<div class="muted">涉及 {int(edits.get("teachers") or 0)} 位导师</div></td>'
+            f'<td>{int(comments.get("comments") or 0)} 条</td>'
+            f"<td>{quota_html}</td>"
+            f'<td class="muted">{_short_time(usage.get("last_at"))}'
+            f'<div>{tokens:,} tokens</div></td>'
+            "</tr>"
+        )
+
+    version_rows: list[str] = []
+    kind_labels = {
+        "initial": "初始", "edit": "人工编辑", "ai": "AI 协同",
+        "restore": "版本恢复", "suggestion": "修改建议",
+    }
+    for item in versions:
+        teacher = str(item.get("teacher") or "")
+        version = int(item.get("version") or 0)
+        kind = str(item.get("kind") or "edit")
+        message = str(item.get("message") or "—")
+        if len(message) > 90:
+            message = message[:90] + "…"
+        version_rows.append(
+            "<tr>"
+            f'<td class="muted">{_short_time(item.get("created_at"))}</td>'
+            f'<td><span class="teacher">{html.escape(str(item.get("author") or ""))}</span></td>'
+            f"<td>{html.escape(teacher)}</td>"
+            f"<td>v{version}</td>"
+            f"<td>{html.escape(kind_labels.get(kind, kind))}</td>"
+            f'<td class="muted">{html.escape(message)}</td>'
+            f'<td><a class="btn ghost small" href="/report/{quote(teacher)}/versions">查看版本</a></td>'
+            "</tr>"
+        )
+    if not version_rows:
+        version_rows.append(
+            '<tr><td colspan="7" class="empty">还没有报告修改记录</td></tr>'
+        )
+
+    ai_rows: list[str] = []
+    for item in recent_usage:
+        status = str(item.get("status") or "")
+        badge = (
+            '<span class="badge ok">成功</span>'
+            if status == "success"
+            else '<span class="badge no">失败</span>'
+        )
+        error = str(item.get("error") or "")
+        if len(error) > 100:
+            error = error[:100] + "…"
+        duration = int(item.get("duration_ms") or 0) / 1000.0
+        ai_rows.append(
+            "<tr>"
+            f'<td class="muted">{_short_time(item.get("created_at"))}</td>'
+            f'<td>{html.escape(str(item.get("username") or ""))}</td>'
+            f"<td>{html.escape(str(item.get('teacher') or '—'))}</td>"
+            f'<td><span class="model-pill">{html.escape(str(item.get("model") or "—"))}</span></td>'
+            f"<td>{badge}</td>"
+            f'<td class="muted">{duration:.1f}s</td>'
+            f'<td class="muted">{int(item.get("total_tokens") or 0):,}</td>'
+            f'<td class="muted">{html.escape(error or "—")}</td>'
+            "</tr>"
+        )
+    if not ai_rows:
+        ai_rows.append(
+            '<tr><td colspan="8" class="empty">本月还没有 AI 协同修改记录</td></tr>'
+        )
+
+    total_versions = sum(
+        int(item.get("versions") or 0) for item in version_summary.values()
+    )
+    total_ai = sum(
+        int(item.get("requests") or 0) for item in usage_summary.values()
+    )
+    total_tokens = sum(
+        int(item.get("total_tokens") or 0) for item in usage_summary.values()
+    )
+    active_ai_users = sum(
+        1 for item in usage_summary.values() if int(item.get("requests") or 0) > 0
+    )
+    quota_text = f"{monthly_quota} 次/月" if monthly_quota else "不限"
+    model_is_luna = "luna" in ai_model.lower()
+
+    return f"""
+<div class="admin-stats">
+  <div class="admin-stat"><div class="label">账号</div><div class="value">{len(users)}</div><div class="sub">{active_ai_users} 个账号本月使用过 AI</div></div>
+  <div class="admin-stat"><div class="label">报告版本</div><div class="value">{total_versions}</div><div class="sub">全部教师累计</div></div>
+  <div class="admin-stat"><div class="label">AI 协同修改</div><div class="value">{total_ai}</div><div class="sub">{month_label} · 北京时间</div></div>
+  <div class="admin-stat"><div class="label">本月 Tokens</div><div class="value">{total_tokens:,}</div><div class="sub">成功与失败调用合计</div></div>
+</div>
+
+<div class="audit-note">
+  人工 AI 协同修改（编辑器右侧对话栏）固定使用前置高性价比模型
+  <span class="model-pill">{html.escape(ai_model or "未配置")}</span>
+  {('· 已确认是 Luna' if model_is_luna else '· 当前配置不是 Luna，请检查 LLM_MODEL_FRONT')}。
+  每位用户额度：<b>{quota_text}</b>，按北京时间自然月统计；额度由
+  <code>CHECK_MENTOR_AI_EDIT_MONTHLY_QUOTA</code> 控制，设为 0 表示不限。
+</div>
+
+<div class="section-head"><h2>用户提交与 AI 额度</h2><span class="hint">{month_label} · 北京时间</span></div>
+<div class="table-wrap">
+  <table>
+    <thead><tr><th>用户</th><th>角色</th><th>报告修改</th><th>审核意见</th><th>本月 AI 修改额度</th><th>最近 AI 使用</th></tr></thead>
+    <tbody>{''.join(user_rows) if user_rows else '<tr><td colspan="6" class="empty">暂无账号</td></tr>'}</tbody>
+  </table>
+</div>
+
+<div class="section-head"><h2>最近的提交更改</h2><span class="hint">最近 {len(versions)} 条版本记录</span></div>
+<div class="table-wrap">
+  <table>
+    <thead><tr><th>时间（北京时间）</th><th>用户</th><th>导师</th><th>版本</th><th>类型</th><th>说明</th><th>操作</th></tr></thead>
+    <tbody>{''.join(version_rows)}</tbody>
+  </table>
+</div>
+
+<div class="section-head"><h2>AI 使用明细</h2><span class="hint">最近 {len(recent_usage)} 次调用</span></div>
+<div class="table-wrap">
+  <table>
+    <thead><tr><th>时间（北京时间）</th><th>用户</th><th>导师</th><th>模型</th><th>状态</th><th>耗时</th><th>Tokens</th><th>错误</th></tr></thead>
+    <tbody>{''.join(ai_rows)}</tbody>
+  </table>
+</div>
+"""
+
+
 def _ensure_versions_current(
     settings: Settings, teacher: str
 ) -> tuple[str, dict[str, Any]]:
@@ -3836,6 +6220,11 @@ def _report_page(teacher: str, text: str) -> str:
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/site.webmanifest">
+<meta name="theme-color" content="#071523">
 <title>导师学术画像报告（官方版）</title>
 <style>{_REPORT_CSS}</style>
 </head>
@@ -4024,6 +6413,11 @@ _REVIEW_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/site.webmanifest">
+<meta name="theme-color" content="#071523">
 <meta name="csrf-token" content="__CSRF__">
 <title>__PAGE_TITLE__</title>
 <style>__CSS__</style>
@@ -4361,10 +6755,7 @@ def _keywords_text(
 
 
 def _short_time(value: Any) -> str:
-    text = str(value or "").strip()
-    if not text:
-        return "—"
-    return text.replace("T", " ")[:16]
+    return format_china_time(value)
 
 
 def _review_requirement(item: dict[str, Any]) -> str:
@@ -5108,6 +7499,8 @@ def create_app(workspace_root: str | Path | None = None) -> FastAPI:
         teacher_status=TeacherStatusStore(
             runtime / "reviews" / "teacher_status.db"
         ),
+        ai_usage=AIUsageStore(runtime / "ai" / "usage.db"),
+        ai_edit_monthly_quota=_env_int("CHECK_MENTOR_AI_EDIT_MONTHLY_QUOTA", 100),
         reviewer_enabled=bool(reviewer_password) and auth_mode == "session",
         reviewer_username=reviewer_username,
     )
@@ -5480,7 +7873,59 @@ def create_app(workspace_root: str | Path | None = None) -> FastAPI:
 
     @app.get("/favicon.ico")
     def favicon() -> Response:
-        return Response(status_code=204)
+        path = _ASSETS_DIR / "favicon.ico"
+        if not path.is_file():
+            return Response(status_code=204)
+        return FileResponse(
+            path,
+            media_type="image/x-icon",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
+    @app.get("/favicon.svg")
+    def favicon_svg() -> Response:
+        path = _ASSETS_DIR / "favicon.svg"
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="favicon not found")
+        return FileResponse(
+            path,
+            media_type="image/svg+xml",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
+    @app.get("/apple-touch-icon.png")
+    def apple_touch_icon() -> Response:
+        path = _ASSETS_DIR / "apple-touch-icon.png"
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="icon not found")
+        return FileResponse(
+            path,
+            media_type="image/png",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
+    @app.get("/site.webmanifest")
+    def site_manifest() -> Response:
+        path = _ASSETS_DIR / "site.webmanifest"
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="manifest not found")
+        return FileResponse(
+            path,
+            media_type="application/manifest+json",
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
+
+    @app.get("/assets/{filename}")
+    def branding_asset(filename: str) -> Response:
+        if filename not in _PUBLIC_ASSETS:
+            raise HTTPException(status_code=404, detail="asset not found")
+        path = _ASSETS_DIR / filename
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="asset not found")
+        return FileResponse(
+            path,
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
 
     @app.get("/healthz")
     def healthz() -> dict[str, Any]:
@@ -6363,6 +8808,35 @@ def create_app(workspace_root: str | Path | None = None) -> FastAPI:
             content=_users_content_html(users),
         )
 
+    @app.get("/admin/activity", response_class=HTMLResponse)
+    def admin_activity_page(request: Request) -> HTMLResponse:
+        _require_admin(request, "仅管理员可以查看使用审计")
+        cfg = _settings(request)
+        users = cfg.auth.list_users()
+        month_started = month_start_epoch()
+        ai_model = (
+            os.getenv("LLM_MODEL_FRONT", "").strip()
+            or os.getenv("LLM_MODEL", "").strip()
+            or "未配置"
+        )
+        return _page(
+            request,
+            page="activity",
+            title="使用审计",
+            eyebrow="CHECK-MENTOR · AI USAGE & CHANGES",
+            lede="统一查看各账号提交的报告修改、审核意见，以及本月 AI 协同修改额度与每次调用的模型、耗时和 Tokens。",
+            content=_admin_activity_content_html(
+                users,
+                cfg.versions.list_all(150),
+                cfg.versions.summary_by_author(),
+                cfg.reviews.summary_by_actor(),
+                cfg.ai_usage.summary_by_user(since=month_started),
+                cfg.ai_usage.list_recent(150),
+                monthly_quota=int(cfg.ai_edit_monthly_quota or 0),
+                ai_model=ai_model,
+            ),
+        )
+
     @app.post("/api/reports/{teacher}/versions")
     async def save_report_version(request: Request, teacher: str) -> JSONResponse:
         _require_report_editor(request)
@@ -6497,7 +8971,48 @@ def create_app(workspace_root: str | Path | None = None) -> FastAPI:
         content = str(payload.get("content") or "")
         if len(content) > 500_000:
             raise HTTPException(status_code=400, detail="报告内容过长")
-        return {"teacher": teacher, "html": _markdown_report_html(content)}
+        return {"teacher": teacher, "html": _markdown_preview_html(content)}
+
+    def _llm_usage_counts(result: Any) -> tuple[int, int, int]:
+        metadata = getattr(result, "response_metadata", {}) or {}
+        usage: dict[str, Any] = {}
+        if isinstance(metadata, dict):
+            for key in ("token_usage", "usage", "usage_metadata"):
+                value = metadata.get(key)
+                if isinstance(value, dict):
+                    usage = value
+                    break
+        if not usage:
+            value = getattr(result, "usage_metadata", None)
+            if isinstance(value, dict):
+                usage = value
+        prompt = int(
+            usage.get("prompt_tokens")
+            or usage.get("input_tokens")
+            or usage.get("input_token_count")
+            or 0
+        )
+        completion = int(
+            usage.get("completion_tokens")
+            or usage.get("output_tokens")
+            or usage.get("output_token_count")
+            or 0
+        )
+        total = int(
+            usage.get("total_tokens")
+            or usage.get("total_token_count")
+            or prompt + completion
+        )
+        return max(0, prompt), max(0, completion), max(0, total)
+
+    def _llm_reported_model(result: Any, fallback: str) -> str:
+        metadata = getattr(result, "response_metadata", {}) or {}
+        if isinstance(metadata, dict):
+            for key in ("model_name", "model", "model_id"):
+                value = str(metadata.get(key) or "").strip()
+                if value:
+                    return value
+        return fallback
 
     @app.post("/api/reports/{teacher}/ai-edit")
     async def ai_edit_report(request: Request, teacher: str) -> dict[str, Any]:
@@ -6515,6 +9030,23 @@ def create_app(workspace_root: str | Path | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail="修改要求过长")
         if not os.getenv("OPENAI_API_KEY", "").strip():
             raise HTTPException(status_code=503, detail="服务端未配置模型 API")
+        author = _current_author(request)
+        started = time.monotonic()
+        quota = max(0, int(getattr(cfg, "ai_edit_monthly_quota", 0) or 0))
+        month_started = month_start_epoch()
+        used_before = cfg.ai_usage.count_for_user(author, since=month_started)
+        if quota and used_before >= quota:
+            raise HTTPException(
+                status_code=429,
+                detail=(
+                    f"本月 AI 协同修改额度已用完（{used_before}/{quota}），"
+                    "请联系管理员调整额度"
+                ),
+            )
+        configured_model = (
+            os.getenv("LLM_MODEL_FRONT", "").strip()
+            or os.getenv("LLM_MODEL", "").strip()
+        )
         history_lines: list[str] = []
         raw_history = payload.get("history")
         if isinstance(raw_history, list):
@@ -6528,7 +9060,7 @@ def create_app(workspace_root: str | Path | None = None) -> FastAPI:
                         f"{'用户' if role == 'user' else 'AI'}: {text[:1200]}"
                     )
         try:
-            from .llm import create_final_llm
+            from .llm import create_front_llm
             import difflib
 
             context = build_skill_context(
@@ -6537,7 +9069,9 @@ def create_app(workspace_root: str | Path | None = None) -> FastAPI:
                 max_chars=40_000,
                 include_report=False,
             )
-            llm = create_final_llm()
+            # 人工协同编辑固定走前置高性价比模型（生产配置为 Luna），
+            # 不占用最终成文模型，兼顾速度与成本。
+            llm = create_front_llm()
             system = (
                 "You are a meticulous co-editor of an official academic profile "
                 "report. Use only the facts in the supplied SKILL MATERIALS and "
@@ -6585,23 +9119,66 @@ def create_app(workspace_root: str | Path | None = None) -> FastAPI:
             )
             if len(diff_text) > 200_000:
                 diff_text = diff_text[:200_000] + "\n...（差异过长，已截断）"
-            author = _current_author(request)
+            prompt_tokens, completion_tokens, total_tokens = _llm_usage_counts(
+                result
+            )
+            model_name = _llm_reported_model(result, configured_model)
+            duration_ms = round((time.monotonic() - started) * 1000)
+            try:
+                cfg.ai_usage.record(
+                    author,
+                    teacher=teacher,
+                    action="report_edit",
+                    model=model_name,
+                    status="success",
+                    prompt_chars=len(content) + len(instruction),
+                    output_chars=len(text),
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    total_tokens=total_tokens,
+                    duration_ms=duration_ms,
+                )
+            except Exception:
+                logger.exception("记录 AI 使用量失败")
+            used_after = cfg.ai_usage.count_for_user(author, since=month_started)
             cfg.auth.audit_event(
                 "report_ai_edit",
                 author,
                 _client_ip(request),
                 teacher=teacher,
                 chars=len(text),
+                model=model_name,
+                total_tokens=total_tokens,
+                duration_ms=duration_ms,
             )
             return {
                 "teacher": teacher,
                 "content": text,
                 "diff": diff_text,
-                "model": os.getenv("LLM_MODEL_FINAL", "").strip(),
+                "model": model_name,
+                "usage": {
+                    "used": used_after,
+                    "quota": quota,
+                    "remaining": max(0, quota - used_after) if quota else None,
+                },
             }
         except HTTPException:
             raise
         except Exception as exc:
+            duration_ms = round((time.monotonic() - started) * 1000)
+            try:
+                cfg.ai_usage.record(
+                    author,
+                    teacher=teacher,
+                    action="report_edit",
+                    model=configured_model,
+                    status="failed",
+                    prompt_chars=len(content) + len(instruction),
+                    duration_ms=duration_ms,
+                    error=str(exc),
+                )
+            except Exception:
+                logger.exception("记录 AI 使用失败次数时出错")
             logger.exception("AI report edit failed")
             raise HTTPException(status_code=502, detail=f"AI 修改失败: {exc}") from exc
 
@@ -6742,6 +9319,10 @@ def create_app(workspace_root: str | Path | None = None) -> FastAPI:
             cfg.auth.delete_user(username)
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        try:
+            cfg.ai_usage.delete_for_user(username)
+        except Exception:
+            logger.exception("删除账号 AI 使用记录失败: %s", username)
         cfg.auth.audit_event(
             "admin_user_deleted",
             _current_author(request),

@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640">
+  <defs>
+    <radialGradient id="sp-bg" cx="50%" cy="42%" r="78%">
+      <stop offset="0" stop-color="#0b2238"/>
+      <stop offset="0.62" stop-color="#071523"/>
+      <stop offset="1" stop-color="#040c16"/>
+    </radialGradient>
+  </defs>
+  <rect width="1280" height="640" fill="url(#sp-bg)"/>
+  <g opacity="0.12" fill="none" stroke="#8ac7f4">
+    <circle cx="640" cy="320" r="300" stroke-dasharray="2 12"/>
+    <ellipse cx="640" cy="320" rx="520" ry="210" transform="rotate(-14 640 320)"/>
+  </g>
+  <image href="logo-banner.svg" x="40" y="155" width="1200" height="327"/>
+  <text x="640" y="562" text-anchor="middle" font-family="'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif" font-size="20" letter-spacing="6" fill="#8fa9c4">OPEN-SOURCE ACADEMIC MENTOR ATLAS</text>
+</svg>

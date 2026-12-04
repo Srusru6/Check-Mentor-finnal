@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo-banner.png" alt="Check-Mentor · 学术开盒" width="880">
+</p>
+
 # Check-Mentor
 
 **Turn a folder of PDFs into an academic profile report — fully automated.**
@@ -168,6 +172,7 @@ that gateway's model identifiers.
 | `HOMEPAGE_LLM` | No | `1` | Set `0` to force rule-based homepage content (no model) |
 | `HOMEPAGE_WEB` | No | `1` | Set `0` to omit public web evidence from the homepage |
 | `CHECK_MENTOR_AUTO_HOMEPAGE` | No | `1` | After an upload finishes its report, also build the latest homepage; `0` keeps it manual |
+| `CHECK_MENTOR_AI_EDIT_MONTHLY_QUOTA` | No | `100` | Per-account monthly AI co-edit quota (China-time calendar month); `0` = unlimited |
 | `OPENALEX_MAILTO` | No | — | Optional OpenAlex polite-pool email |
 | `OPENALEX_API_KEY` | No | — | Optional OpenAlex API key (higher quota) |
 | `TAVILY_API_KEY` | No | — | Optional general web search provider |
@@ -281,10 +286,15 @@ rebuilding the homepage picks up report updates. When no model is available,
 the homepage falls back to a deterministic profile built from the same raw
 materials. `--no-ai` forces that fallback, `--no-include-web` disables public
 web evidence, and `--refresh` regenerates cached AI content. The web UI
-exposes the same flow at `/home/<teacher>`; the landing page is a
-department-grouped gallery, while upload and review live at `/upload` and
-`/review`. New upload jobs build the latest homepage automatically after the
-report finishes (`CHECK_MENTOR_AUTO_HOMEPAGE=0` disables this); staff can
+exposes the same flow at `/home/<teacher>`; the landing page is a full-screen,
+immersive Canvas star map centered on Peking University's School of Physics:
+a slowly undulating water-like mesh connects departments (sub-centers) and
+teachers (selectable stars). Moving the pointer opens a sci-fi lens that
+magnifies nearby labels and ripples the mesh; wheel zooms, drag pans, click
+selects/focuses, and double-click opens a homepage. A full-screen card library
+and approved/unapproved filters remain available, while upload and review live
+at `/upload` and `/review`. New upload jobs build the
+latest homepage automatically after the report finishes (`CHECK_MENTOR_AUTO_HOMEPAGE=0` disables this); staff can
 also use the “生成主页 / 重建主页” actions on the review page.
 
 ### Visual Dashboard
@@ -459,7 +469,10 @@ Set `REPORT_OFFICIAL=0` to restore the web-enabled style; the per-run
   edits. It no longer regenerates or overwrites the report.
 - Review editors and admins can open `/report/<teacher>/edit` and edit the
   Markdown directly with a formatting toolbar and live preview. The author is
-  forced from the authenticated session; clients cannot forge it.
+  forced from the authenticated session; clients cannot forge it. Source and
+  preview scroll in lockstep and support two-way indexing: click a preview
+  block to select its source lines, or move the source cursor to highlight and
+  reveal the corresponding preview block.
 - Every save appends a new version visible at `/report/<teacher>/versions`.
   Versions can be viewed, diffed, and restored; restoring also creates a new
   version, so history is never deleted.
@@ -467,7 +480,14 @@ Set `REPORT_OFFICIAL=0` to restore the web-enabled style; the per-run
   sends the current report together with the teacher's Skill materials
   (submission text, paper excerpts, analysis logs, publication records) to the
   model, supports multi-turn instructions, and returns a complete revision plus
-  a diff. Nothing is saved until a human applies and saves it.
+  a diff. Nothing is saved until a human applies and saves it. Co-edit calls use
+  `LLM_MODEL_FRONT` (the high-value Luna model in production), not the final
+  report model; each call and its token usage is recorded per account.
+- Admins can open `/admin/activity` for a unified audit: each account's report
+  edits, review comments, monthly AI co-edit quota usage, and per-call model,
+  duration, tokens, and errors. The review-approval filter on the gallery
+  switches between all / approved / unapproved teacher cards. All displayed
+  times use China Standard Time (`Asia/Shanghai`).
 - `/api/teachers/<teacher>/skill` downloads a Skill ZIP containing `SKILL.md`,
   the teacher's submitted text, report, paper Markdown, analysis logs,
   publication records, and `manifest.json` for later Agent use or development.
@@ -757,9 +777,11 @@ The built-in auth layer is designed for public deployments:
 | `GET /report/{teacher}/download` | Download the Markdown source |
 | `GET /api/teachers/{teacher}/skill` | Download the teacher Skill ZIP |
 | `GET /admin/users` | Admin: reviewer account management |
+| `GET /admin/activity` | Admin: per-account edits, AI quota usage, and call ledger |
 | `GET/POST /api/reports/{teacher}/versions` | List versions / save a new version (forced author) |
 | `POST /api/reports/{teacher}/ai-edit` | AI co-edit using the teacher Skill context |
 
+> AI quota is counted per authenticated account per China-time calendar month.
 > Legacy routes `/api/reviews/{teacher}/changes`, `/api/reviews/changes`, and
 > `/api/reviews/changes/{id}/apply|reject` remain for API compatibility, but
 > the review UI uses the versioned editor at `/report/{teacher}/edit`.
@@ -987,6 +1009,14 @@ wiring with a mocked orchestrator. No API calls are made.
   `FORWARDED_ALLOW_IPS` to your reverse proxy. Do not expose the app worker
   directly to the public internet.
 - Cross-check before publishing: `git grep -nE "(sk-|AIza)[A-Za-z0-9_-]{16,}"`.
+
+## Brand assets
+
+- `assets/logo-mark.svg` — primary square mark (also served as the site favicon).
+- `assets/logo-banner.svg` / `.png` — horizontal lockup used in this README.
+- `assets/logo-512.png` — use as the GitHub repository avatar.
+- `.github/social-preview.png` — ready-to-upload GitHub social preview (1280×640).
+- `assets/site.webmanifest` and the icon PNGs provide PWA / home-screen icons.
 
 ## License
 

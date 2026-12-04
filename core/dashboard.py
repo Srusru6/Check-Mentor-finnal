@@ -32,6 +32,7 @@ from typing import Any
 from urllib.parse import quote
 
 from .report_writer import strip_meta_discourse
+from .time_display import CHINA_TZ
 
 _ACCENTS = ("#3056d3", "#0e9f8a", "#e08b2d", "#7c5cd6", "#d4547a")
 
@@ -771,7 +772,7 @@ def render_dashboard(data: dict[str, Any]) -> str:
     years = [p["year"] for p in papers if p.get("year")]
     core = sum(1 for p in representative_papers if p["core"])
     year_range = f"{min(years)}–{max(years)}" if years else "—"
-    generated = datetime.now().strftime("%Y-%m-%d %H:%M")
+    generated = datetime.now(CHINA_TZ).strftime("%Y-%m-%d %H:%M")
 
     catalog_author = data.get("catalog_author") or {}
     author_name = str(catalog_author.get("title") or "").strip()
