@@ -20,6 +20,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .supplement import load_supplement_manifest
+
 SNAPSHOT_FILENAME = "submission_snapshot.json"
 REPORT_SUFFIX = "_final_report.md"
 _DOI_RE = re.compile(r"10\.\d{4,9}/[^\s<>\"'，。；;、\]\)）]+", re.IGNORECASE)
@@ -27,8 +29,13 @@ _DOI_LINK_RE = re.compile(
     r"\[([^\]]+)\]\((?:https?://(?:dx\.)?doi\.org/)?(10\.\d{4,9}/[^)\s]+)\)",
     re.IGNORECASE,
 )
-_LATIN_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9\-]{2,}")
+_URL_RE = re.compile(r"(?:https?://|www\.)[^\s<>\"'）)]+", re.IGNORECASE)
+_LATIN_CLASS = r"A-Za-zÀ-ʯͰ-ϿЀ-ӿ"
+_LATIN_WORD_RE = re.compile(
+    rf"[{_LATIN_CLASS}][{_LATIN_CLASS}0-9\-⁰-₟]{{2,}}"
+)
 _CJK_RUN_RE = re.compile(r"[一-鿿]+")
+_CJK_TERM_SIZE = 4
 _HEADING_RE = re.compile(r"^##\s+\S", re.MULTILINE)
 _STOP_WORDS = {
     "the", "and", "for", "with", "from", "that", "this", "are", "was", "were",
@@ -49,10 +56,18 @@ def normalize_doi(value: str) -> str:
 
 
 def normalize_text(value: str) -> str:
-    return re.sub(r"[^0-9a-z一-鿿]+", "", (value or "").lower())
+    return re.sub(
+        r"[^0-9a-zÀ-ʯͰ-ϿЀ-ӿ⁰-₟一-鿿]+",
+        "",
+        (value or "").lower(),
+    )
 
 
-def _cjk_terms(text: str, size: int = 4) -> set[str]:
+def _strip_urls(text: str) -> str:
+    return _URL_RE.sub(" ", text or "")
+
+
+def _cjk_terms(text: str, size: int = _CJK_TERM_SIZE) -> set[str]:
     terms: set[str] = set()
     for run in _CJK_RUN_RE.findall(text):
         if len(run) <= size:
@@ -65,11 +80,12 @@ def _cjk_terms(text: str, size: int = 4) -> set[str]:
 
 
 def _latin_terms(text: str) -> set[str]:
-    return {
-        word.lower()
-        for word in _LATIN_WORD_RE.findall(text or "")
-        if word.lower() not in _STOP_WORDS
-    }
+    terms: set[str] = set()
+    for word in _LATIN_WORD_RE.findall(_strip_urls(text)):
+        normalized = normalize_text(word)
+        if len(normalized) >= 3 and normalized not in _STOP_WORDS:
+            terms.add(normalized)
+    return terms
 
 
 def _concepts(text: str) -> set[str]:
@@ -77,11 +93,67 @@ def _concepts(text: str) -> set[str]:
     return {item for item in concepts if item not in _STOP_WORDS}
 
 
-def _coverage_ratio(concepts: set[str], report_norm: str) -> tuple[float, list[str]]:
+def _coverage_ratio(concepts: set[str], report_norm: str) -> float:
     if not concepts:
-        return 1.0, []
-    matched = sorted(term for term in concepts if term in report_norm)
-    return len(matched) / len(concepts), matched[:8]
+        return 1.0
+    matched = sum(1 for term in concepts if term in report_norm)
+    return matched / len(concepts)
+
+
+def _matched_keywords(text: str, report_norm: str, limit: int = 8) -> list[str]:
+    """提取报告中真实命中的可读关键词/短语，按原文出现顺序返回。
+
+    中文按 4 字窗口判断命中，再把重叠窗口合并回原文中的连续片段，避免
+    展示“准模型的”“型的涵义”这类无意义碎片；拉丁词按整词匹配；URL 不参与
+    关键词提取。
+    """
+    cleaned = _strip_urls(text)
+    found: list[tuple[int, str]] = []
+
+    for match in _LATIN_WORD_RE.finditer(cleaned):
+        word = match.group(0)
+        normalized = normalize_text(word)
+        if len(normalized) < 3 or normalized in _STOP_WORDS:
+            continue
+        if normalized in report_norm:
+            found.append((match.start(), word))
+
+    for match in _CJK_RUN_RE.finditer(cleaned):
+        run = match.group(0)
+        if len(run) < 2:
+            continue
+        if len(run) <= _CJK_TERM_SIZE:
+            if run in report_norm and run not in _STOP_WORDS:
+                found.append((match.start(), run))
+            continue
+        hits = [False] * len(run)
+        for index in range(len(run) - _CJK_TERM_SIZE + 1):
+            if run[index:index + _CJK_TERM_SIZE] in report_norm:
+                for offset in range(_CJK_TERM_SIZE):
+                    hits[index + offset] = True
+        start: int | None = None
+        for index in range(len(run) + 1):
+            hit = hits[index] if index < len(run) else False
+            if hit and start is None:
+                start = index
+            elif not hit and start is not None:
+                phrase = run[start:index]
+                if len(phrase) >= 2 and phrase not in _STOP_WORDS:
+                    found.append((match.start() + start, phrase))
+                start = None
+
+    found.sort(key=lambda item: item[0])
+    keywords: list[str] = []
+    seen: set[str] = set()
+    for _, phrase in found:
+        key = normalize_text(phrase)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        keywords.append(phrase)
+        if len(keywords) >= max(1, int(limit)):
+            break
+    return keywords
 
 
 def _split_requirement_lines(text: str) -> list[str]:
@@ -120,7 +192,7 @@ def _split_requirement_lines(text: str) -> list[str]:
 
 def _requirement_check(text: str, report_norm: str) -> dict[str, Any]:
     concepts = _concepts(text)
-    ratio, matched = _coverage_ratio(concepts, report_norm)
+    ratio = _coverage_ratio(concepts, report_norm)
     exact = bool(normalize_text(text)) and normalize_text(text) in report_norm
     if exact:
         ratio = 1.0
@@ -131,7 +203,7 @@ def _requirement_check(text: str, report_norm: str) -> dict[str, Any]:
         "text": text,
         "coverage": round(ratio, 3),
         "covered": covered,
-        "matched_terms": matched,
+        "matched_terms": _matched_keywords(text, report_norm),
         "concept_count": len(concepts),
     }
 
@@ -163,13 +235,10 @@ def _publication_check(pub: dict[str, Any], report_norm: str,
         return result
 
     concepts = _concepts(title)
-    if concepts:
-        ratio, matched = _coverage_ratio(concepts, report_norm)
-    else:
-        ratio, matched = 0.0, []
+    ratio = _coverage_ratio(concepts, report_norm) if concepts else 0.0
     threshold = 0.8 if len(concepts) <= 3 else 0.6
     result["coverage"] = round(ratio, 3)
-    result["matched_terms"] = matched
+    result["matched_terms"] = _matched_keywords(title, report_norm)
     if concepts and ratio >= threshold:
         result.update(covered=True, match="关键词")
     elif title_norm and len(title_norm) >= 24 and title_norm[:24] in report_norm:
@@ -239,6 +308,10 @@ def _normalize_publication(raw: Any) -> dict[str, Any] | None:
         "venue": str(raw.get("venue") or ""),
         "publish_date": str(raw.get("publish_date") or raw.get("date") or ""),
         "role": str(raw.get("role") or "main"),
+        "supplemented": bool(raw.get("supplemented")),
+        "supplement_source": str(raw.get("supplement_source") or ""),
+        "supplement_status": str(raw.get("supplement_status") or ""),
+        "supplement_note": str(raw.get("supplement_note") or ""),
     }
 
 
@@ -275,7 +348,7 @@ def _submission_from_workspace(teacher: str, data_root: Path) -> dict[str, Any]:
     metadata = _load_json(data_root / "metadata_items.json")
     if isinstance(metadata, dict):
         for filename, item in metadata.items():
-            if not isinstance(item, dict):
+            if not isinstance(item, dict) or item.get("supplemented"):
                 continue
             pub = _normalize_publication(
                 {
@@ -290,6 +363,8 @@ def _submission_from_workspace(teacher: str, data_root: Path) -> dict[str, Any]:
         manifest = _load_json(data_root / "ingestion_manifest.json")
         if isinstance(manifest, dict):
             for item in manifest.get("papers") or []:
+                if not isinstance(item, dict) or item.get("supplemented"):
+                    continue
                 pub = _normalize_publication(item)
                 if pub:
                     publications.append(pub)
@@ -298,7 +373,9 @@ def _submission_from_workspace(teacher: str, data_root: Path) -> dict[str, Any]:
     manifest = _load_json(data_root / "ingestion_manifest.json")
     if isinstance(manifest, dict):
         for item in manifest.get("papers") or []:
-            md_path = str((item or {}).get("md_path") or "")
+            if not isinstance(item, dict) or item.get("supplemented"):
+                continue
+            md_path = str(item.get("md_path") or "")
             if md_path:
                 files.append(Path(md_path).name)
 
@@ -317,31 +394,69 @@ def _submission_from_workspace(teacher: str, data_root: Path) -> dict[str, Any]:
     }
 
 
+def _supplement_publications(data_root: Path) -> tuple[list[dict[str, Any]], int]:
+    """读取自动补充清单；只保留 Markdown 文件仍存在的记录。"""
+    manifest = load_supplement_manifest(data_root)
+    items: list[dict[str, Any]] = []
+    for item in manifest.get("papers") or []:
+        if not isinstance(item, dict) or not item.get("stem"):
+            continue
+        md_file = data_root / "main" / f"{item['stem']}.md"
+        if not md_file.is_file():
+            continue
+        doi = str(item.get("doi") or "").strip()
+        pub = _normalize_publication(
+            {
+                **item,
+                "url": item.get("url")
+                or (f"https://doi.org/{doi}" if doi else ""),
+                "supplemented": True,
+                "supplement_source": item.get("supplement_source")
+                or "public_catalog",
+                "supplement_status": item.get("supplement_status") or "",
+                "supplement_note": item.get("supplement_note") or "",
+            }
+        )
+        if pub:
+            items.append(pub)
+    target = manifest.get("target")
+    try:
+        target = int(target) if target is not None else 0
+    except (TypeError, ValueError):
+        target = 0
+    return items, target
+
+
 def load_submission(teacher: str, workspace_root: str | Path) -> dict[str, Any]:
     root = Path(workspace_root)
     data_root = root / "data" / teacher
     snapshot = _load_json(data_root / SNAPSHOT_FILENAME)
     if not isinstance(snapshot, dict):
-        return _submission_from_workspace(teacher, data_root)
-
-    submission = _submission_from_snapshot(snapshot)
-    fallback = _submission_from_workspace(teacher, data_root)
-    # 多文件上传 / 单 PDF 场景，快照可能没有可识别的提交清单；
-    # 用入库后的元数据补全论文列表，避免审核页显示 0 篇。
-    if fallback["publications"] and (
-        not submission["publications"]
-        or all(
-            not pub.get("doi") and not pub.get("authors")
-            for pub in submission["publications"]
-        )
-    ):
-        submission["publications"] = fallback["publications"]
-        if submission["origin"] == "snapshot":
-            submission["origin"] = "snapshot+metadata"
-    if not submission["requirements"]:
-        submission["requirements"] = fallback["requirements"]
-    if not submission["files"]:
-        submission["files"] = fallback["files"]
+        submission = _submission_from_workspace(teacher, data_root)
+    else:
+        submission = _submission_from_snapshot(snapshot)
+        fallback = _submission_from_workspace(teacher, data_root)
+        # 多文件上传 / 单 PDF 场景，快照可能没有可识别的提交清单；
+        # 用入库后的元数据补全论文列表，避免审核页显示 0 篇。
+        if fallback["publications"] and (
+            not submission["publications"]
+            or all(
+                not pub.get("doi") and not pub.get("authors")
+                for pub in submission["publications"]
+            )
+        ):
+            submission["publications"] = fallback["publications"]
+            if submission["origin"] == "snapshot":
+                submission["origin"] = "snapshot+metadata"
+        if not submission["requirements"]:
+            submission["requirements"] = fallback["requirements"]
+        if not submission["files"]:
+            submission["files"] = fallback["files"]
+    supplements, supplement_target = _supplement_publications(
+        root / "data" / teacher
+    )
+    submission["supplemented_publications"] = supplements
+    submission["supplement_target"] = supplement_target
     return submission
 
 
@@ -389,9 +504,13 @@ def build_review(teacher: str, workspace_root: str | Path) -> dict[str, Any]:
         _publication_check(pub, report_norm, report_dois)
         for pub in submission["publications"]
     ]
+    supplements = [
+        _publication_check(pub, report_norm, report_dois)
+        for pub in submission.get("supplemented_publications") or []
+    ]
     submitted_dois = {
         normalize_doi(str(pub.get("doi") or ""))
-        for pub in publications
+        for pub in publications + supplements
         if normalize_doi(str(pub.get("doi") or ""))
     }
     requirements = [
@@ -406,6 +525,8 @@ def build_review(teacher: str, workspace_root: str | Path) -> dict[str, Any]:
 
     stats = {
         "submitted_publications": len(publications),
+        "supplemented_publications": len(supplements),
+        "supplement_target": submission.get("supplement_target") or 0,
         "covered_publications": covered_papers,
         "publication_coverage": (
             round(covered_papers / len(publications), 3) if publications else None
@@ -429,12 +550,14 @@ def build_review(teacher: str, workspace_root: str | Path) -> dict[str, Any]:
             "path": str(report_path),
             "chars": len(report_text),
             "updated_at": report_updated,
+            "text": report_text,
             "html": render_markdown_html(report_text),
             "download_url": f"/report/{teacher}/download",
             "view_url": f"/report/{teacher}",
         },
         "checks": {
             "publications": publications,
+            "supplemented_publications": supplements,
             "missing_publications": [pub for pub in publications if not pub["covered"]],
             "requirements": requirements,
             "missing_requirements": [

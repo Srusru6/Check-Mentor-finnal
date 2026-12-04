@@ -1,5 +1,6 @@
 """Web 服务（FastAPI）路由、鉴权与异步任务测试；不调用真实模型。"""
 import json
+import threading
 import time
 from pathlib import Path
 
@@ -10,6 +11,16 @@ pytest.importorskip("httpx")
 from fastapi.testclient import TestClient  # noqa: E402
 
 from core import webapp  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _auth_off(monkeypatch):
+    """业务路由测试默认关闭认证；认证行为由 tests/test_auth.py 覆盖。"""
+    monkeypatch.setenv("CHECK_MENTOR_AUTH_MODE", "off")
+    monkeypatch.setenv("CHECK_MENTOR_SECURE_COOKIES", "0")
+    monkeypatch.delenv("CHECK_MENTOR_API_TOKEN", raising=False)
+    monkeypatch.delenv("CHECK_MENTOR_REVIEWER_PASSWORD", raising=False)
+    monkeypatch.delenv("CHECK_MENTOR_REVIEWER_USERNAME", raising=False)
 
 
 def _seed_teacher(root: Path, teacher: str) -> None:
@@ -36,6 +47,19 @@ def _seed_teacher(root: Path, teacher: str) -> None:
     (output / f"{teacher}_final_report.md").write_text(
         "# 学术画像报告\n\n## 研究方向\n\n拓扑物态。\n", encoding="utf-8"
     )
+
+
+def test_list_teachers_uses_department_directory(tmp_path: Path):
+    _seed_teacher(tmp_path, "李老师")
+    (tmp_path / "mnote.txt").write_text(
+        "李老师\t理论物理研究所\n", encoding="utf-8"
+    )
+
+    teachers = webapp.list_teachers(tmp_path)
+    item = next(entry for entry in teachers if entry["name"] == "李老师")
+
+    assert item["department"] == "理论物理研究所"
+    assert item["affiliation"] == "理论物理研究所"
 
 
 def _fake_run_pdf_report(*, input_path, teacher, workspace_root, **kwargs):
@@ -74,6 +98,13 @@ def test_index_health_and_empty_teacher_list(tmp_path):
         assert index.status_code == 200
         assert "学术画像报告服务" in index.text
         assert "<script src=" not in index.text
+        assert "处理队列" in index.text
+        assert 'id="queue-body"' in index.text
+        assert "批量提交" in index.text
+        assert 'id="change-form"' not in index.text
+        assert "导师主页" in index.text
+        assert 'id="home-grid"' in index.text
+        assert "重建全部主页" in index.text
 
         health = client.get("/healthz").json()
         assert health["status"] == "ok"
@@ -93,9 +124,19 @@ def test_teacher_list_dashboard_and_report(tmp_path):
         assert teacher["name"] == "张三"
         assert teacher["papers"] == 1
         assert teacher["has_report"] is True
+        assert teacher["has_homepage"] is False
         assert teacher["has_dashboard"] is False
 
-        # 首次访问按需生成 Dashboard
+        # 首次访问按需生成非官方主页（规则回退，不调用模型）
+        homepage = client.get("/home/张三")
+        assert homepage.status_code == 200
+        assert "张三" in homepage.text
+        assert "非官方" in homepage.text
+        assert (tmp_path / "output" / "张三_homepage.html").is_file()
+        teacher = client.get("/api/teachers").json()["teachers"][0]
+        assert teacher["has_homepage"] is True
+
+        # 首次访问按需生成数据看板
         dashboard = client.get("/dashboard/张三")
         assert dashboard.status_code == 200
         assert "张三" in dashboard.text
@@ -153,9 +194,42 @@ def test_upload_runs_background_job(tmp_path, monkeypatch):
         assert any(item["name"] == "李老师" for item in teachers)
 
 
+def test_homepage_job_generates_unofficial_page(tmp_path, monkeypatch):
+    _seed_teacher(tmp_path, "李老师")
+
+    def fake_build_homepage(teacher, workspace_root=None, **kwargs):
+        target = Path(workspace_root) / "output" / f"{teacher}_homepage.html"
+        target.write_text(
+            f"<html><body>{teacher} 非官方主页</body></html>", encoding="utf-8"
+        )
+        return target
+
+    monkeypatch.setattr(webapp, "build_homepage", fake_build_homepage)
+    app = webapp.create_app(tmp_path)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/teachers/李老师/homepage", json={"include_web": False}
+        )
+        assert response.status_code == 202
+        job = response.json()
+        assert job["kind"] == "homepage"
+        assert job["status"] == "queued"
+
+        done = _wait_for_job(client, job["id"])
+        assert done["status"] == "success"
+        assert done["homepage_url"] == "/home/%E6%9D%8E%E8%80%81%E5%B8%88"
+        assert (tmp_path / "output" / "李老师_homepage.html").is_file()
+
+        home = client.get("/home/李老师")
+        assert home.status_code == 200
+        assert "非官方主页" in home.text
+
+
 def test_upload_requires_token_when_configured(tmp_path, monkeypatch):
     monkeypatch.setattr(webapp, "run_pdf_report", _fake_run_pdf_report)
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("CHECK_MENTOR_AUTH_MODE", "token")
     monkeypatch.setenv("CHECK_MENTOR_API_TOKEN", "s3cret")
     app = webapp.create_app(tmp_path)
 
@@ -300,6 +374,66 @@ def test_review_page_shows_submission_vs_report(tmp_path, monkeypatch):
         assert teacher["review_url"] == "/review/%E5%BC%A0%E8%80%81%E5%B8%88"
 
 
+def test_review_dark_theme_covers_forms_and_report_blocks(tmp_path, monkeypatch):
+    monkeypatch.delenv("CHECK_MENTOR_API_TOKEN", raising=False)
+    _seed_snapshot(tmp_path, "暗色老师")
+    app = webapp.create_app(tmp_path)
+
+    with TestClient(app) as client:
+        page = client.get("/review/暗色老师")
+        assert page.status_code == 200
+        css = page.text
+        assert ".comment-form input[type=text]" in css
+        assert ".raw-report-text" in css
+        assert ".change-block.old" in css
+        assert ".report-body blockquote{background:rgba(201,164,107,.06)" in css
+        assert ".report-body code{background:rgba(255,255,255,.06)" in css
+        assert ".pub.supplement{background:rgba(201,164,107,.06)" in css
+
+
+def test_review_marks_supplemented_papers(tmp_path, monkeypatch):
+    monkeypatch.delenv("CHECK_MENTOR_API_TOKEN", raising=False)
+    _seed_snapshot(tmp_path, "补充老师")
+    data_root = tmp_path / "data" / "补充老师"
+    main_dir = data_root / "main"
+    main_dir.mkdir(parents=True)
+    (main_dir / "supp_1.md").write_text("# Supplement\n\nAbstract.", encoding="utf-8")
+    (data_root / "supplement_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "teacher": "补充老师",
+                "target": 20,
+                "papers": [
+                    {
+                        "stem": "supp_1",
+                        "title": "Auto Supplemented Paper",
+                        "doi": "10.1234/supp",
+                        "publish_date": "2026",
+                        "venue": "Nature",
+                        "authors": ["补充老师"],
+                        "supplement_source": "openalex",
+                        "supplement_status": "abstract",
+                        "supplement_note": "公开发表记录自动补充",
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    app = webapp.create_app(tmp_path)
+
+    with TestClient(app) as client:
+        page = client.get("/review/补充老师")
+        assert page.status_code == 200
+        assert "自动补充论文" in page.text
+        assert "Auto Supplemented Paper" in page.text
+        assert "自动补充" in page.text
+        assert "非教师提交" in page.text
+        assert "10.1234/supp" in page.text
+
+
 def test_review_escapes_untrusted_content(tmp_path, monkeypatch):
     monkeypatch.delenv("CHECK_MENTOR_API_TOKEN", raising=False)
     _seed_snapshot(tmp_path, "注入老师")
@@ -324,6 +458,7 @@ def test_review_escapes_untrusted_content(tmp_path, monkeypatch):
 
 
 def test_review_requires_token_when_configured(tmp_path, monkeypatch):
+    monkeypatch.setenv("CHECK_MENTOR_AUTH_MODE", "token")
     monkeypatch.setenv("CHECK_MENTOR_API_TOKEN", "s3cret")
     _seed_snapshot(tmp_path, "私有老师")
     app = webapp.create_app(tmp_path)
@@ -359,6 +494,7 @@ def test_regenerate_endpoint_uses_existing_data(tmp_path, monkeypatch):
 def test_regenerate_endpoint_validates_teacher_and_token(tmp_path, monkeypatch):
     monkeypatch.setattr(webapp, "regenerate_report", _fake_regenerate)
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("CHECK_MENTOR_AUTH_MODE", "token")
     monkeypatch.setenv("CHECK_MENTOR_API_TOKEN", "s3cret")
     app = webapp.create_app(tmp_path)
 
@@ -383,3 +519,306 @@ def test_regenerate_endpoint_validates_teacher_and_token(tmp_path, monkeypatch):
 def test_safe_teacher_rejects_path_traversal(name):
     with pytest.raises(Exception):
         webapp.safe_teacher(name)
+
+
+# ---------------------------------------------------------------------------
+# 教师通过状态
+# ---------------------------------------------------------------------------
+
+
+def test_teacher_status_defaults_and_update(tmp_path):
+    from core.teacher_status import TeacherStatusStore
+
+    _seed_teacher(tmp_path, "张三")
+    app = webapp.create_app(tmp_path)
+
+    with TestClient(app) as client:
+        listing = client.get("/api/teachers").json()["teachers"]
+        item = next(t for t in listing if t["name"] == "张三")
+        assert item["approved"] is False
+        assert item["status_updated_by"] == ""
+        assert item["status_updated_at"] == ""
+
+        updated = client.post(
+            "/api/teachers/张三/status", json={"approved": True}
+        )
+        assert updated.status_code == 200
+        record = updated.json()
+        assert record["approved"] is True
+        assert record["updated_by"] == "admin"
+
+        item = next(
+            t
+            for t in client.get("/api/teachers").json()["teachers"]
+            if t["name"] == "张三"
+        )
+        assert item["approved"] is True
+        assert item["status_updated_by"] == "admin"
+        assert item["status_updated_at"]
+
+        # 表单字符串也支持
+        assert client.post(
+            "/api/teachers/张三/status", data={"approved": "false"}
+        ).json()["approved"] is False
+
+        assert client.post(
+            "/api/teachers/张三/status", json={"approved": "maybe"}
+        ).status_code == 400
+        assert client.post(
+            "/api/teachers/不存在/status", json={"approved": True}
+        ).status_code == 404
+
+    store = TeacherStatusStore(
+        tmp_path / "runtime" / "reviews" / "teacher_status.db"
+    )
+    assert store.get("张三")["approved"] is False
+    assert store.get("张三")["updated_by"] == "admin"
+
+
+# ---------------------------------------------------------------------------
+# 删除教师画像
+# ---------------------------------------------------------------------------
+
+
+def test_delete_teacher_removes_profile_and_related_records(tmp_path):
+    from core.teacher_status import TeacherStatusStore
+
+    teacher = "删除测试老师"
+    _seed_teacher(tmp_path, teacher)
+    output = tmp_path / "output"
+    (output / f"{teacher}_dashboard.html").write_text("<html></html>", encoding="utf-8")
+    (output / f"{teacher}_homepage.html").write_text("<html></html>", encoding="utf-8")
+    (output / f"{teacher}_report_run.json").write_text("{}", encoding="utf-8")
+
+    store = TeacherStatusStore(tmp_path / "runtime" / "reviews" / "teacher_status.db")
+    store.set_status(teacher, True, updated_by="admin")
+
+    job_id = "aabbccdd1122"
+    jobs_dir = tmp_path / "runtime" / "jobs"
+    jobs_dir.mkdir(parents=True, exist_ok=True)
+    (jobs_dir / f"{job_id}.json").write_text(
+        json.dumps(
+            {
+                "id": job_id,
+                "kind": "analyze",
+                "status": "success",
+                "teacher": teacher,
+                "filename": "submission.zip",
+                "created_at": "2026-01-01T00:00:00+00:00",
+                "updated_at": "2026-01-01T00:00:00+00:00",
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    upload_dir = tmp_path / "runtime" / "uploads" / job_id
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    (upload_dir / "x.zip").write_bytes(b"zip")
+
+    app = webapp.create_app(tmp_path)
+    with TestClient(app) as client:
+        wrong = client.request(
+            "DELETE",
+            f"/api/teachers/{teacher}",
+            json={"confirm": "错误姓名"},
+        )
+        assert wrong.status_code == 400
+        assert (tmp_path / "data" / teacher).is_dir()
+
+        response = client.request(
+            "DELETE",
+            f"/api/teachers/{teacher}",
+            json={"confirm": teacher},
+        )
+        assert response.status_code == 200
+        result = response.json()
+        assert result["ok"] is True
+        assert result["deleted_jobs"] == [job_id]
+        assert all(t["name"] != teacher for t in client.get("/api/teachers").json()["teachers"])
+        assert not (tmp_path / "data" / teacher).exists()
+        assert not (output / f"{teacher}_final_report.md").exists()
+        assert not (output / f"{teacher}_dashboard.html").exists()
+        assert not (output / f"{teacher}_homepage.html").exists()
+        assert not (output / f"{teacher}_report_run.json").exists()
+        assert not (jobs_dir / f"{job_id}.json").exists()
+        assert not upload_dir.exists()
+
+    assert store.get(teacher)["approved"] is False
+
+
+def test_delete_teacher_rejects_active_job(tmp_path):
+    teacher = "运行中老师"
+    _seed_teacher(tmp_path, teacher)
+    job_id = "11223344aabb"
+    app = webapp.create_app(tmp_path)
+
+    with TestClient(app) as client:
+        jobs_dir = tmp_path / "runtime" / "jobs"
+        jobs_dir.mkdir(parents=True, exist_ok=True)
+        (jobs_dir / f"{job_id}.json").write_text(
+            json.dumps(
+                {
+                    "id": job_id,
+                    "kind": "analyze",
+                    "status": "running",
+                    "teacher": teacher,
+                    "filename": "submission.zip",
+                    "created_at": "2026-01-01T00:00:00+00:00",
+                    "updated_at": "2026-01-01T00:00:00+00:00",
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        response = client.request(
+            "DELETE",
+            f"/api/teachers/{teacher}",
+            json={"confirm": teacher},
+        )
+        assert response.status_code == 409
+        assert (tmp_path / "data" / teacher).is_dir()
+
+
+# ---------------------------------------------------------------------------
+# 批量上传与处理队列
+# ---------------------------------------------------------------------------
+
+
+def _fake_batch_report(*, input_path, teacher, workspace_root, **kwargs):
+    """批量测试用：以文件名作为教师名，模拟每份提交独立生成。"""
+    root = Path(workspace_root)
+    name = teacher or Path(input_path).stem
+    _seed_teacher(root, name)
+    return {
+        "status": "success",
+        "teacher": name,
+        "report": str(root / "output" / f"{name}_final_report.md"),
+        "dashboard": str(root / "output" / f"{name}_dashboard.html"),
+        "counts": {"main": 1, "ref1": 0, "cited": 0},
+    }
+
+
+def test_batch_upload_creates_one_job_per_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(webapp, "run_pdf_report", _fake_batch_report)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    app = webapp.create_app(tmp_path)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/analyze/batch",
+            files=[
+                ("files", ("alpha.pdf", b"%PDF-1.4 alpha", "application/pdf")),
+                ("files", ("beta.pdf", b"%PDF-1.4 beta", "application/pdf")),
+            ],
+            data={"test_mode": "true"},
+        )
+        assert response.status_code == 202
+        payload = response.json()
+        assert payload["count"] == 2
+        assert len({job["batch_id"] for job in payload["jobs"]}) == 1
+        ids = [job["id"] for job in payload["jobs"]]
+        assert len(set(ids)) == 2
+
+        for job_id in ids:
+            done = _wait_for_job(client, job_id)
+            assert done["status"] == "success"
+            assert done["batch_id"] == payload["batch_id"]
+
+        assert (tmp_path / "output" / "alpha_final_report.md").is_file()
+        assert (tmp_path / "output" / "beta_final_report.md").is_file()
+
+
+def test_queue_endpoint_reports_positions(tmp_path, monkeypatch):
+    started = threading.Event()
+    release = threading.Event()
+    calls = {"count": 0}
+
+    def _slow_report(*, input_path, teacher, workspace_root, **kwargs):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            started.set()
+            release.wait(10)
+        return _fake_batch_report(
+            input_path=input_path,
+            teacher=teacher,
+            workspace_root=workspace_root,
+            **kwargs,
+        )
+
+    monkeypatch.setattr(webapp, "run_pdf_report", _slow_report)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("CHECK_MENTOR_JOB_WORKERS", "1")
+    app = webapp.create_app(tmp_path)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/analyze/batch",
+            files=[
+                ("files", ("one.pdf", b"%PDF-1.4 one", "application/pdf")),
+                ("files", ("two.pdf", b"%PDF-1.4 two", "application/pdf")),
+                ("files", ("three.pdf", b"%PDF-1.4 three", "application/pdf")),
+            ],
+            data={"test_mode": "true"},
+        )
+        assert response.status_code == 202
+        ids = [job["id"] for job in response.json()["jobs"]]
+        assert started.wait(5)
+
+        snapshot = client.get("/api/queue").json()
+        assert snapshot["workers"] == 1
+        assert snapshot["counts"]["running"] == 1
+        assert snapshot["counts"]["queued"] == 2
+        assert [job["queue_position"] for job in snapshot["queued"]] == [1, 2]
+        assert snapshot["running"][0]["queue_position"] is None
+        assert snapshot["queued"][0]["queue_total"] == 2
+
+        jobs_payload = client.get("/api/jobs?limit=10").json()
+        assert jobs_payload["queue_total"] == 2
+        queued = [job for job in jobs_payload["jobs"] if job["status"] == "queued"]
+        assert len(queued) == 2
+
+        release.set()
+        for job_id in ids:
+            assert _wait_for_job(client, job_id)["status"] == "success"
+
+        idle = client.get("/api/queue").json()
+        assert idle["counts"]["queued"] == 0
+        assert idle["counts"]["running"] == 0
+        assert idle["counts"]["success"] == 3
+        assert len(idle["recent"]) == 3
+
+
+def test_batch_upload_rejects_uniform_teacher(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    app = webapp.create_app(tmp_path)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/analyze/batch",
+            files=[
+                ("files", ("a.pdf", b"%PDF-1.4 a", "application/pdf")),
+                ("files", ("b.pdf", b"%PDF-1.4 b", "application/pdf")),
+            ],
+            data={"teacher": "张三"},
+        )
+        assert response.status_code == 400
+        assert "教师姓名" in response.json()["detail"]
+        assert client.get("/api/queue").json()["counts"]["queued"] == 0
+
+
+def test_batch_upload_respects_file_count_limit(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("CHECK_MENTOR_MAX_BATCH_FILES", "2")
+    app = webapp.create_app(tmp_path)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/analyze/batch",
+            files=[
+                ("files", ("a.pdf", b"%PDF-1.4 a", "application/pdf")),
+                ("files", ("b.pdf", b"%PDF-1.4 b", "application/pdf")),
+                ("files", ("c.pdf", b"%PDF-1.4 c", "application/pdf")),
+            ],
+        )
+        assert response.status_code == 400
+        assert "最多 2 个文件" in response.json()["detail"]

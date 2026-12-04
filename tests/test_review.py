@@ -3,7 +3,13 @@ import json
 from pathlib import Path
 
 from core.ingestion import extract_submission_snapshot
-from core.review import build_review, normalize_doi
+from core.review import (
+    _matched_keywords,
+    _requirement_check,
+    build_review,
+    normalize_doi,
+    normalize_text,
+)
 
 
 def _write_submission(root: Path) -> None:
@@ -151,3 +157,38 @@ def test_build_review_handles_missing_report(tmp_path):
 def test_normalize_doi_variants():
     assert normalize_doi("https://doi.org/10.1234/ABC.") == "10.1234/abc"
     assert normalize_doi("doi: 10.1234/x") == "10.1234/x"
+
+
+# ---------------------------------------------------------------------------
+# “命中关键词”应展示按原文顺序合并后的可读短语
+# ---------------------------------------------------------------------------
+
+
+def test_matched_keywords_merge_cjk_fragments_in_source_order():
+    text = "挖掘标准模型的涵义，探索未来基础物理研究方向"
+    report_norm = normalize_text(
+        "报告提到挖掘标准模型的涵义，以及未来基础物理研究方向。"
+    )
+    terms = _matched_keywords(text, report_norm)
+    assert terms == ["挖掘标准模型的涵义", "未来基础物理研究方向"]
+    # 不应再出现 4 字滑窗碎片
+    assert "准模型的" not in terms
+    assert "型的涵义" not in terms
+    assert "掘标准模" not in terms
+
+
+def test_matched_keywords_ignore_urls_and_keep_unicode_words():
+    report_norm = normalize_text("研究 moiré WSe₂ 超导")
+    terms = _matched_keywords(
+        "参考 https://example.com 的 moiré WSe₂ 超导", report_norm
+    )
+    assert "https" not in terms
+    assert "moiré" in terms
+    assert "WSe₂" in terms
+
+
+def test_requirement_check_returns_readable_keywords():
+    text = "挖掘标准模型的涵义"
+    result = _requirement_check(text, normalize_text(text))
+    assert result["covered"] is True
+    assert result["matched_terms"] == [text]
