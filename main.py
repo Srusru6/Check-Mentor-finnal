@@ -252,6 +252,62 @@ def cmd_dashboard(ns: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_homepage(ns: argparse.Namespace) -> int:
+    """生成非官方教师个人主页（独立于官方报告）。"""
+    from core.homepage import build_homepage, list_homepage_teachers
+
+    repo = Path(__file__).resolve().parent
+    root = Path(ns.workspace_root) if ns.workspace_root else repo
+    if ns.all and ns.teacher:
+        print("❌ --all 与 --teacher 不能同时使用")
+        return 1
+    if not ns.all and not ns.teacher:
+        print("❌ 请指定 --teacher 或 --all")
+        return 1
+    if ns.all and ns.output:
+        print("❌ --output 只能与 --teacher 一起使用")
+        return 1
+
+    teachers = list_homepage_teachers(root) if ns.all else [ns.teacher]
+    if not teachers:
+        print("❌ 没有找到可生成主页的教师数据")
+        return 1
+
+    results = []
+    failures = 0
+    for index, teacher in enumerate(teachers, 1):
+        print(f"\n[{index}/{len(teachers)}] 生成非官方主页: {teacher}")
+        try:
+            path = build_homepage(
+                teacher=teacher,
+                workspace_root=root,
+                output_path=ns.output if not ns.all else None,
+                refresh=ns.refresh,
+                include_web=ns.include_web,
+                language=ns.language,
+                use_llm=not ns.no_ai,
+                open_browser=bool(ns.open_browser and not ns.all),
+            )
+            results.append({"teacher": teacher, "status": "success", "homepage": str(path)})
+            print(f"[OK] 主页已生成: {path}")
+        except Exception as exc:
+            failures += 1
+            results.append({"teacher": teacher, "status": "failed", "error": str(exc)})
+            print(f"❌ 主页生成失败: {teacher}: {exc}")
+
+    print(json.dumps(
+        {
+            "status": "success" if not failures else ("partial" if results else "failed"),
+            "total": len(results),
+            "failed": failures,
+            "results": results,
+        },
+        ensure_ascii=False,
+        indent=2,
+    ))
+    return 0 if not failures else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description='Check-Mentor 统一入口')
     sub = p.add_subparsers(dest='cmd', required=True)
@@ -309,6 +365,28 @@ def build_parser() -> argparse.ArgumentParser:
     pd.add_argument('--open', dest='open_browser', action='store_true',
                     help='生成后自动在浏览器中打开')
     pd.set_defaults(func=cmd_dashboard)
+
+    # homepage：基于原始材料生成非官方教师个人主页（AI 内容独立于报告，报告以独立区块展示）
+    ph = sub.add_parser(
+        'homepage',
+        help='生成非官方教师个人主页（AI 自主整理；已生成的官方报告会嵌入页面）',
+    )
+    ph.add_argument('--teacher', default=None, help='教师姓名（对应 data/<teacher>）')
+    ph.add_argument('--all', action='store_true',
+                    help='为所有已有教师数据重建主页')
+    ph.add_argument('--output', default=None, help='输出 HTML 路径（仅单教师）')
+    ph.add_argument('--language', default='Chinese', help='主页语言（默认 Chinese）')
+    ph.add_argument('--refresh', action='store_true',
+                    help='忽略已缓存的主页内容并重新调用模型')
+    ph.add_argument('--no-ai', action='store_true',
+                    help='只使用确定性回退内容，不调用模型')
+    ph.add_argument('--include-web', dest='include_web',
+                    action=argparse.BooleanOptionalAction, default=True,
+                    help='是否使用公开网络信息（默认启用；可用 --no-include-web 关闭）')
+    ph.add_argument('--workspace-root', default=None, help='项目根目录（默认当前仓库根目录）')
+    ph.add_argument('--open', dest='open_browser', action='store_true',
+                    help='生成后自动在浏览器中打开（仅单教师）')
+    ph.set_defaults(func=cmd_homepage)
 
     return p
 
