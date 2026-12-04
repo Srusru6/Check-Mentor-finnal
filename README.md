@@ -4,7 +4,7 @@
 
 Check-Mentor ingests a professor's publications (single PDF, directory, ZIP, or JSON
 manifest), parses them into clean Markdown, enriches the metadata through Crossref
-and arXiv, runs three LLM-powered analysis workflows, and writes a coherent report
+and arXiv, runs two LLM-powered analysis workflows, and writes a coherent report
 in your target language.
 
 [中文说明](README.zh-CN.md)
@@ -21,11 +21,32 @@ in your target language.
 - **Public web research** — the front model generates search queries; OpenAlex
   (plus optional Tavily) supplies citation, venue, and author-profile evidence for
   a linked “Public Web Information” chapter.
+- **Complete publication record** — OpenAlex, Crossref, Semantic Scholar, and
+  ORCID are cross-referenced to reconstruct the professor's full public record.
+  Submitted publications are marked as *important representative works*; the rest
+  become secondary context for the summarization model and feed all-paper
+  Dashboard statistics.
+- **Bohrium public scholar profile** — fetches affiliation, citations, h-index,
+  research directions, education/work history, and the paper list via the Bohrium
+  API (or a per-teacher scholar ID in `data/<teacher>/bohrium_scholar.json`).
+  Bohrium papers are merged into the public record and its name/affiliation are
+  used to correct OpenAlex same-name mismatches.
 - **Cost-aware two-tier LLMs** — a cheaper/faster *front* model handles per-paper
   analysis, clustering, and scoring; a stronger *final* model handles synthesis,
-  the report body, and translation.
-- **Three analysis workflows** — professor contributions, field hot topics, and
-  undergraduate project ideas.
+  the report body, and dashboard translation.
+- **Two analysis workflows** — professor contributions and field hot topics.
+  Undergraduate project recommendations have been removed from the pipeline and
+  are never generated again.
+- **Central prompt configuration** — every LLM prompt lives in
+  `config/prompts.yaml`, with reusable rules, system/user message pairs, and
+  automatic placeholder/brace handling.
+- **Direct target-language report writing** — the final report is written from
+  structured per-paper facts, not translated sentence by sentence; weak DOI /
+  filename titles are repaired from the paper text or public metadata first.
+- **Undergraduate-facing official report** — accessible third-person prose that
+  uses the teacher's display name (name plus honorific) at every mention and no
+  paper titles in the body; `[^n]` superscript citations jump to a deterministic
+  reference table at the end.
 - **Extensible input adapter registry** — add a new format by implementing one class.
 - **Schema-agnostic teacher submissions** — accepts `submission.json` or any
   teacher/publication JSON with common field aliases, nested sections, or a plain
@@ -61,13 +82,17 @@ in your target language.
         ┌──────────────────────────────────────────┐
         │ Workflow 1 — contribution analysis       │
         │ Workflow 2 — field hot topics            │  front model
-        │ Workflow 3 — undergraduate project ideas │
         └──────────────────────────────────────────┘
                      │
-                     ▼  front model queries -> OpenAlex (+ optional Tavily)
-        public web evidence (citations, venues, author profile)
+                     ▼  Bohrium public scholar profile (optional)
+        name / affiliation / citations / h-index / directions / papers
                      │
-                     ▼  final model (synthesis + translation)
+                     ▼  OpenAlex / Crossref / Semantic Scholar / ORCID
+        full public publication record (Bohrium + OpenAlex, cross-verified)
+        submitted list -> important representative works
+        other records  -> secondary context
+                     │
+                     ▼  final model (synthesis + report writing)
         output/<teacher>_final_report.md
 ```
 
@@ -108,7 +133,7 @@ OPENAI_API_KEY="sk-..."
 OPENAI_API_BASE="https://api.openai.com/v1"
 
 LLM_MODEL_FRONT="gpt-4.1-mini"   # per-paper analysis / clustering / scoring
-LLM_MODEL_FINAL="gpt-4.1"        # synthesis / report body / translation
+LLM_MODEL_FINAL="gpt-4.1"        # synthesis / report writing / dashboard translation
 LLM_MODEL="gpt-4.1"              # legacy default
 LLM_FALLBACK_MODEL="gpt-4.1-mini" # retry on parse/API failure
 LLM_TEMPERATURE="0.3"
@@ -126,6 +151,7 @@ that gateway's model identifiers.
 | `LLM_MODEL` | No | `gpt-4.1-mini` | Legacy default model |
 | `LLM_FALLBACK_MODEL` | No | — | Retry model on the same endpoint |
 | `LLM_TEMPERATURE` | No | `0.3` | Sampling temperature |
+| `LLM_TIMEOUT` | No | `90` | Per-request timeout (seconds) for OpenAI-compatible models |
 | `GEMINI_API_KEY` | No | — | Optional synthesis-first model |
 | `DASHSCOPE_API_KEY` | No | — | Optional fallback when `LLM_FALLBACK_MODEL` is empty |
 | `REPORT_OFFICIAL` | No | `1` | Official public-report style; suppresses the web-research chapter |
@@ -137,14 +163,50 @@ that gateway's model identifiers.
 | `WEB_RESEARCH_MAX_PAPERS` | No | `8` | Papers looked up in OpenAlex |
 | `WEB_RESEARCH_MAX_QUERIES` | No | `6` | Model-generated search queries |
 | `WEB_RESEARCH_TIMEOUT` | No | `12` | Per-request timeout (seconds) |
+| `HOMEPAGE_LLM` | No | `1` | Set `0` to force rule-based homepage content (no model) |
+| `HOMEPAGE_WEB` | No | `1` | Set `0` to omit public web evidence from the homepage |
 | `OPENALEX_MAILTO` | No | — | Optional OpenAlex polite-pool email |
 | `OPENALEX_API_KEY` | No | — | Optional OpenAlex API key (higher quota) |
 | `TAVILY_API_KEY` | No | — | Optional general web search provider |
+| `PUBLICATION_CATALOG` | No | `1` | Build the full public publication record (OpenAlex / Crossref / Semantic Scholar / ORCID) |
+| `PUBLICATION_CATALOG_MAX_WORKS` | No | `400` | Maximum works fetched per source |
+| `PUBLICATION_CATALOG_PROMPT_LIMIT` | No | `120` | Maximum public records injected into the synthesis prompt |
+| `PUBLICATION_CATALOG_TIMEOUT` | No | `20` | Per-request timeout (seconds) |
+| `SEMANTIC_SCHOLAR_API_KEY` | No | — | Optional; the shared Semantic Scholar quota is heavily rate-limited |
+| `SUPPLEMENT_PAPERS` | No | `1` | Auto-download newest public papers when fewer than the target exist |
+| `MIN_ANALYSIS_PAPERS` | No | `20` | Target number of `main` papers before supplementation stops |
+| `SUPPLEMENT_MAX_ATTEMPTS` | No | `40` | Maximum public records attempted (including download failures) |
+| `BOHRIUM` | No | `1` | Fetch the Bohrium public scholar profile (`0` disables) |
+| `BOHR_ACCESS_KEY` | No | — | Bohrium OpenAPI key; without it, use a local scholar ID |
+| `BOHRIUM_TIMEOUT` | No | `15` | Per-request timeout (seconds) |
+| `BOHRIUM_MAX_PAPERS` | No | `200` | Maximum Bohrium papers fetched |
+| `BOHRIUM_CACHE_TTL` | No | `604800` | Response cache TTL (seconds) |
+| `BOHRIUM_WEB_API_BASE` | No | `https://dicp.bohrium.com/bohrapi/v1` | Public endpoint used without a key |
 | `MINERU_TOKEN` | No | — | OCR for scanned PDFs |
-| `CHECK_MENTOR_OFFLINE` | No | — | `1` disables Crossref / arXiv / OpenAlex / Tavily |
+| `CHECK_MENTOR_OFFLINE` | No | — | `1` disables Crossref / arXiv / OpenAlex / Tavily / Bohrium |
 | `CHECK_MENTOR_WORKSPACE` | No | repo root | Workspace for `data/`, `output/`, `log/`, job state |
-| `CHECK_MENTOR_API_TOKEN` | No | — | Require `Bearer` token for upload / job APIs |
-| `CHECK_MENTOR_MAX_UPLOAD_MB` | No | `200` | Total upload size cap per job |
+| `CHECK_MENTOR_PROMPTS_FILE` | No | `config/prompts.yaml` | Override the central prompt configuration file |
+| `CHECK_MENTOR_AUTH_MODE` | No | `session` | `session` login, `token` legacy bearer, `off` (dev only) |
+| `CHECK_MENTOR_SESSION_HOURS` | No | `12` | Absolute session lifetime |
+| `CHECK_MENTOR_SESSION_IDLE_MINUTES` | No | `30` | Idle session timeout |
+| `CHECK_MENTOR_MAX_SESSIONS` | No | `5` | Concurrent sessions per user (oldest evicted) |
+| `CHECK_MENTOR_LOGIN_MAX_FAILS` | No | `5` | Per-account failures before lockout |
+| `CHECK_MENTOR_LOGIN_LOCK_SECONDS` | No | `900` | Lockout duration |
+| `CHECK_MENTOR_LOGIN_IP_MAX_FAILS` | No | `20` | Per-IP failures per window before `429` |
+| `CHECK_MENTOR_LOGIN_IP_WINDOW_SECONDS` | No | `600` | Per-IP failure window |
+| `CHECK_MENTOR_PASSWORD_MIN_LENGTH` | No | `12` | Minimum password length |
+| `CHECK_MENTOR_SECURE_COOKIES` | No | auto | Force `Secure` cookies (`1`) or disable (`0`) |
+| `CHECK_MENTOR_REQUIRE_HTTPS` | No | `0` | Redirect HTTP to HTTPS (set `1` behind TLS) |
+| `CHECK_MENTOR_ALLOW_API_TOKEN` | No | `0` | In session mode, allow the static token for `/api/*` only |
+| `CHECK_MENTOR_ENABLE_DOCS` | No | `0` | Expose `/docs` + `/openapi.json` (still authenticated) |
+| `CHECK_MENTOR_REVIEWER_PASSWORD` | No | — | Enable shared reviewer login (password only); 6+ characters |
+| `CHECK_MENTOR_REVIEWER_USERNAME` | No | `reviewer` | Username of the shared reviewer account in auth.db |
+| `FORWARDED_ALLOW_IPS` | No | `127.0.0.1` | Trusted reverse-proxy IPs for `X-Forwarded-*` |
+| `HOST` | No | `127.0.0.1` | Bind address for `python server.py` (Docker sets `0.0.0.0`) |
+| `CHECK_MENTOR_API_TOKEN` | No | — | Legacy bearer token (or optional machine token) |
+| `CHECK_MENTOR_MAX_UPLOAD_MB` | No | `200` | Upload cap per submission (per file in a batch) |
+| `CHECK_MENTOR_MAX_BATCH_MB` | No | `500` | Total upload cap for one batch request |
+| `CHECK_MENTOR_MAX_BATCH_FILES` | No | `20` | Files allowed in one batch request |
 | `CHECK_MENTOR_JOB_WORKERS` | No | `1` | Background job concurrency |
 | `CHECK_MENTOR_KEEP_UPLOADS` | No | `0` | Keep uploaded files after a job (debugging) |
 
@@ -174,15 +236,60 @@ python main.py pdf --input "raw_data" --all
 # Rebuild the visual dashboard from existing analysis results
 python main.py dashboard --teacher "Zhang San"
 python main.py dashboard --teacher "Zhang San" --open
+
+# Generate the unofficial AI homepage from existing materials
+python main.py homepage --teacher "Zhang San"
+python main.py homepage --teacher "Zhang San" --refresh --open
+
+# Rebuild homepages for every teacher already under data/
+python main.py homepage --all --refresh
 ```
+
+### Unofficial Teacher Homepage (AI)
+
+`python main.py homepage` creates a self-contained
+`output/<teacher>_homepage.html`: a personal homepage that introduces the
+teacher through research areas, selected works, public web information, and a
+message to prospective students. Unlike the dashboard, it is generated by a
+dedicated AI flow from the raw materials under `data/<teacher>/` (submitted
+metadata, publication catalog, Bohrium profile, teacher requirements, and
+optional public web evidence).
+
+The homepage **AI content is deliberately separate from the official report**,
+while the rendered page displays the report in its own section:
+
+| | Unofficial homepage | Official report |
+|---|---|---|
+| Purpose | Introduce the teacher to visitors | Formal academic profile |
+| Tone | Warm, welcoming, AI-written | Formal, factual, neutral |
+| Public web info | Allowed | Hidden in official mode |
+| Source data | Raw `data/<teacher>/` materials | Two analysis workflows + synthesis |
+| Evaluation of the teacher | May be descriptive, still grounded | Explicitly avoided; research facts only |
+| Report display | Full report embedded read-only at the end | Standalone `/report/<teacher>` page |
+| Output | `output/<teacher>_homepage.html` | `output/<teacher>_final_report.md` |
+| Cache | `data/<teacher>/homepage_content.json` | `output/<teacher>_final_report.md` |
+
+The homepage AI generator never reads `log/<teacher>_*_output.json`,
+`dashboard_i18n.json`, or the final report, so report conclusions cannot leak
+into the AI-written narrative. When `output/<teacher>_final_report.md` exists,
+`render_homepage` embeds its full text in a separate read-only “Official
+report” section at the end; that section is not part of AI generation, and
+rebuilding the homepage picks up report updates. When no model is available,
+the homepage falls back to a deterministic profile built from the same raw
+materials. `--no-ai` forces that fallback, `--no-include-web` disables public
+web evidence, and `--refresh` regenerates cached AI content. The web UI
+exposes the same flow at `/home/<teacher>` and through
+“生成主页 / 重建主页” actions; the landing page is now a homepage gallery.
 
 ### Visual Dashboard
 
 Every `pdf` run also writes `output/<teacher>_dashboard.html` — a
-self-contained, offline-friendly page with KPI cards, the publication-year
-distribution, venue and core-journal breakdown, research directions, hot
-topics, undergraduate project ideas, top-paper radar charts, and the full
-paper list with DOI links.
+self-contained, offline-friendly page with KPI cards, the all-paper
+publication-year distribution (segmented into important representative works vs.
+public-source additions), venue and source breakdown, research directions, hot
+topics, top-paper radar charts, and the full paper list with DOI links. Submitted papers carry an “important representative work”
+badge; records retrieved from OpenAlex / Crossref / Semantic Scholar / ORCID
+carry a “public source” badge and are collapsed by default.
 
 The file embeds all CSS and SVG inline: no CDN, external fonts, or tracking
 scripts. Open it directly in a browser or share it as-is. Rebuild it without
@@ -192,15 +299,20 @@ re-running the models via `python main.py dashboard --teacher <name>`.
 
 | Path | Contents |
 |---|---|
-| `output/<teacher>_final_report.md` | Final report |
+| `output/<teacher>_final_report.md` | Final official report |
+| `output/<teacher>_homepage.html` | Unofficial AI-generated teacher homepage |
 | `output/<teacher>_dashboard.html` | Self-contained visual dashboard |
 | `output/<teacher>_report_run.json` | Run summary (counts, input, timestamps) |
 | `output/<teacher>_regenerate_run.json` | One-click regeneration summary (web service) |
 | `output/pdf_report_batch.json` | Batch summary (`--all`) |
 | `data/<teacher>/main/` | Core publications (Markdown) |
 | `data/<teacher>/ref1/` | Related reference papers |
-| `data/<teacher>/cited/` | Candidate papers for project ideas |
+| `data/<teacher>/cited/` | Additional reference papers |
 | `data/<teacher>/metadata_items.json` | Enriched metadata |
+| `data/<teacher>/homepage_content.json` | Cached AI homepage content (independent of report logs) |
+| `data/<teacher>/publication_catalog.json` | Full public publication record (representative + public-source papers) |
+| `data/<teacher>/bohrium_profile.json` | Bohrium public scholar profile and paper list |
+| `data/<teacher>/bohrium_scholar.json` | Optional manual Bohrium scholar ID |
 | `data/<teacher>/ingestion_manifest.json` | Ingestion record |
 | `data/<teacher>/submission_snapshot.json` | Original submission snapshot for review |
 
@@ -309,10 +421,59 @@ report with a strict information hierarchy:
    remains the factual basis; the model is instructed not to invent facts.
 
 Official mode also uses a formal title, suppresses the public web-research
-chapter, removes machine-process language and uncertainty disclaimers, and
-aligns the undergraduate-project section with the teacher's stated directions.
+chapter, and removes machine-process language and uncertainty disclaimers. The
+report is written for undergraduates in a third-person voice: every mention of
+the teacher uses the display name (name plus honorific, e.g. “乔宏教授”), never a
+bare name; it never puts paper titles, author names, or DOIs in the body, and
+never generates undergraduate project recommendations. Research is
+introduced through accessible prose with `[^n]` superscript citations; the
+deterministic reference table at the end is the only place where paper titles,
+venues, years, and DOI links appear. It explicitly forbids evaluating the
+teacher as a person: the official report describes research topics, methods, and
+documented results, and removes praise/ranking/prestige statements (and gendered
+pronoun assumptions). The unofficial homepage is the place for a warmer,
+AI-written introduction; it may include public web information and is always
+labelled as unofficial.
 Set `REPORT_OFFICIAL=0` to restore the web-enabled style; the per-run
 `--include-web-research` / `--no-include-web-research` flag overrides it.
+
+### Prompt and Output Language
+
+Paper-level analysis, clustering, and scoring still use English prompts. The
+**final report is no longer translated from an English draft**: a dedicated
+writer pass receives the structured per-paper analyses, repaired paper metadata,
+teacher requirements, hot topics, and citation IDs, then writes the report
+directly in the requested language (`Chinese` by default). This avoids
+sentence-by-sentence translation and produces accessible undergraduate-facing
+prose. The writer input contains no paper titles, DOIs, or author names; the
+teacher's name is supplied as the display name (name plus honorific) and is
+repeated that way at every mention. It cites works as `[^n]` and a single
+deduplicated reference table with
+real titles, venues, years, and DOI/links is appended by deterministic code.
+Teacher papers and field-research references share the same footnote numbering;
+field references not cited in the body are still kept in the endnotes.
+Undergraduate project recommendations are neither requested nor rendered.
+
+Before the analysis starts, DOI-like or filename-like titles are repaired by
+`core/title_repair.py`: it checks the public publication record, extracts the
+real title from the paper Markdown, and falls back to OpenAlex / Crossref /
+arXiv. Repaired titles are written back to `metadata_items.json` and
+`publication_catalog.json` and propagated to existing analysis caches/logs, so
+old caches cannot reintroduce placeholder titles.
+
+**All prompts are centralized in [`config/prompts.yaml`](config/prompts.yaml).**
+The loader `core/prompt_config.py` resolves `{name}` placeholders and handles
+LangChain brace escaping, so JSON examples in prompts use normal `{` / `}`.
+`rules.*` contains reusable blocks (English output, official-report neutrality,
+teacher-requirement priority), `messages.*` contains system/user pairs, and
+`templates.*` contains single-text prompts. Set
+`CHECK_MENTOR_PROMPTS_FILE=/path/to/prompts.yaml` to use a different file.
+
+The dashboard's narrative fields are translated in the same run and stored in
+`data/<teacher>/dashboard_i18n.json`; `build_dashboard` overlays them onto the
+analysis logs, so the dashboard matches the report language. Static dashboard
+labels are already Chinese. Regenerating a report refreshes this translation
+file (English reports skip translation and remove any stale file).
 
 ### Public Web Research
 
@@ -334,6 +495,88 @@ key is configured); no other personal data leaves the machine. Set
 `WEB_RESEARCH=0` or `CHECK_MENTOR_OFFLINE=1` to disable all external research.
 Automatically matched profiles can be wrong for common names — the chapter is
 labeled as machine-collected and should be verified before publication.
+
+### Full Publication Record and All-Paper Statistics
+
+Even when official mode suppresses the web-research chapter, report generation
+builds the professor's complete public publication record (`PUBLICATION_CATALOG=1`,
+enabled by default):
+
+1. submitted paper DOIs/titles locate the author in OpenAlex, yielding an ORCID
+   and author profile;
+2. Crossref works are fetched by ORCID, the ORCID public record is read, and
+   Semantic Scholar supplies additional author papers;
+3. records are merged and deduplicated. Every paper in the teacher's submitted
+   list is marked `representative = True` (**important representative work**);
+   the rest are **public-source additions**;
+4. OpenAlex records that cannot be corroborated by Crossref, ORCID, or a shared
+   co-author are filtered out to reduce same-name confusion;
+5. the result is written to `data/<teacher>/publication_catalog.json`. The
+   summarization model receives public records as **secondary context** (career
+   trajectory, venues, citation impact — never a replacement for full-text
+   analysis), and the Dashboard computes all-paper statistics from the union.
+
+The step is best-effort: without a Semantic Scholar key the shared quota may
+return 429, and failures are recorded in `errors` without blocking the report.
+Responses are cached for seven days under `cache/publications/`. Set
+`PUBLICATION_CATALOG=0` or `CHECK_MENTOR_OFFLINE=1` to disable it.
+
+### Automatic Paper Supplementation (fewer than 20 papers)
+
+When `data/<teacher>/main/` contains fewer than `MIN_ANALYSIS_PAPERS` papers
+(20 by default), the pipeline selects not-yet-ingested papers from the public
+record, newest first, before analysis:
+
+1. try to download open-access full text by DOI / URL; fall back to the public
+   abstract when no PDF is available;
+2. write the paper into `data/<teacher>/main/` and analyze it with the teacher's
+   submitted papers;
+3. mark it as `supplemented: true` in `metadata_items.json`,
+   `ingestion_manifest.json`, and `data/<teacher>/supplement_manifest.json`;
+4. the review page lists these separately as “automatic supplements”, with the
+   public source and full-text/abstract status, so maintainers can verify author
+   identity and relevance.
+
+Set `SUPPLEMENT_PAPERS=0` to disable. Supplementation requires network access and
+is skipped when `CHECK_MENTOR_OFFLINE=1`. `SUPPLEMENT_MAX_ATTEMPTS` controls how
+many public records may be attempted.
+
+### Bohrium Public Scholar Profile
+
+With `BOHRIUM=1` (the default), report generation fetches the teacher's Bohrium
+profile before building the publication catalog:
+
+1. read the scholar ID from `data/<teacher>/bohrium_scholar.json`;
+2. if no ID is configured but `BOHR_ACCESS_KEY` is set, search the official
+   Bohrium API by name and affiliation;
+3. fetch the public profile (affiliation, paper/citation counts, h-index,
+   research directions, education/work history) and the paper list (up to
+   `BOHRIUM_MAX_PAPERS`);
+4. write `data/<teacher>/bohrium_profile.json`;
+5. merge Bohrium papers into `publication_catalog.json`. When the existing
+   catalog author does not match the Bohrium name and its confidence is not
+   `high`, public-source records that cannot be found in the Bohrium paper list
+   are dropped to avoid same-name contamination;
+6. pass the profile to the synthesis model as **secondary context** and render a
+   “Public Scholar Profile · Bohrium” section in the Dashboard.
+
+A manual scholar ID (recommended without an official key):
+
+```json
+{
+  "scholar_id": "6972840Q",
+  "name": "Hong Qiao",
+  "institution": "University of Chicago"
+}
+```
+
+Save it as `data/<teacher>/bohrium_scholar.json`. The official OpenAPI
+(`https://open.bohrium.com/openapi/v2/paper-server/scholar/search`) requires
+`Authorization: Bearer $BOHR_ACCESS_KEY`; without a key the pipeline uses the
+site's public read-only endpoint, which is undocumented and may change. Override
+it with `BOHRIUM_WEB_API_BASE`. All responses are treated as untrusted data and
+only known fields are extracted. Responses are cached for seven days under
+`cache/bohrium/`. Set `BOHRIUM=0` or `CHECK_MENTOR_OFFLINE=1` to disable it.
 
 ### Adding a New Input Format
 
@@ -373,35 +616,144 @@ pip install -r requirements-server.txt
 
 export OPENAI_API_KEY="sk-..."
 export OPENAI_API_BASE="https://api.openai.com/v1"
-export CHECK_MENTOR_API_TOKEN="change-me"   # optional, recommended
 
-uvicorn server:app --host 0.0.0.0 --port 8000 --workers 1
+# Create the first login account (interactive; password is not echoed).
+# The CLI reads .env, so it uses the same workspace as the server.
+python -m core.auth add-user admin --admin
+
+python server.py
 ```
 
-Open `http://localhost:8000` for the UI, or `http://localhost:8000/docs` for the
-OpenAPI explorer.
+Open `http://localhost:8000` and log in. The service defaults to **session
+authentication**: every route except `/healthz` and `/login` requires a valid
+session. API docs are disabled by default; set `CHECK_MENTOR_ENABLE_DOCS=1` to
+expose `/docs` (protected by the same access control).
+
+### Authentication and access control
+
+The built-in auth layer is designed for public deployments:
+
+- **Accounts are CLI-only.** There is no web registration. Create, disable,
+  reset, delete, unlock, and revoke sessions with `python -m core.auth`:
+
+  ```bash
+  python -m core.auth list-users
+  python -m core.auth add-user alice --admin
+  python -m core.auth set-password alice
+  python -m core.auth enable-totp alice      # optional TOTP second factor
+  python -m core.auth disable alice
+  python -m core.auth revoke-sessions alice
+  python -m core.auth unlock alice
+  python -m core.auth tail-audit --lines 50
+  ```
+
+- **Passwords** use salted `scrypt` (stdlib, no plaintext storage) and a
+  12-character minimum. **Sessions** are random 256-bit tokens stored server-side
+  as SHA-256 digests, with absolute and idle expiry, HttpOnly/SameSite cookies,
+  and Secure cookies on HTTPS. Logout revokes the server-side session.
+- **TOTP** is optional per user and replay-protected. Enrollment prints the
+  secret/`otpauth://` URI once to the terminal.
+- **First-run bootstrap** (optional, for unattended deployments): when no users
+  exist, `CHECK_MENTOR_BOOTSTRAP_USER` plus
+  `CHECK_MENTOR_BOOTSTRAP_PASSWORD_FILE` (preferred) creates an admin at startup.
+  Remove the secret/values after the first login.
+- **Brute-force protection**: per-account lockout (default 5 failures → 15 min)
+  and per-IP failure limiting (default 20 per 10 min → HTTP 429).
+- **CSRF**: session-authenticated writes require the `X-CSRF-Token` header;
+  login uses a double-submit cookie plus Origin/Sec-Fetch-Site checks. Logout is
+  a POST with the session CSRF token.
+- **Audit log**: `<workspace>/runtime/auth/audit.jsonl` records login success /
+  failure, lockout, logout, and user-management events. Passwords, TOTP codes,
+  and session tokens are never written.
+- **Static token mode** (`CHECK_MENTOR_AUTH_MODE=token`) is kept for machine
+  clients and fails closed if `CHECK_MENTOR_API_TOKEN` is empty. In session mode,
+  set `CHECK_MENTOR_ALLOW_API_TOKEN=1` to accept the static token for `/api/*`
+  only; it never grants HTML page access. Use `off` only for local development.
+- **Reviewer access**: setting `CHECK_MENTOR_REVIEWER_PASSWORD` adds a
+  password-only reviewer login. All reviewers share the password and can only
+  view reports, dashboards, and submission comparisons, download Markdown,
+  submit review comments, and propose report changes (visible to all logged-in
+  users). Change proposals are applied only after an admin approves them. They
+  cannot upload, regenerate, or access job APIs. Changing the password updates
+  the shared account and revokes existing reviewer sessions.
+- **Teacher approval flag**: every teacher in the gallery shows an
+  approved/not-approved badge (default not approved), along with who changed it
+  and when. Only admins can toggle it; reviewers and regular users can view it.
+  Status is stored in `<workspace>/runtime/reviews/teacher_status.db` and
+  survives restarts.
+- **Uploaded files and records**: reviewers and admins can open a teacher's
+  review page and inspect every stored file (Markdown, metadata, submission
+  snapshot, ingestion manifest, etc.), the full job/upload history, and any
+  retained original uploads. Original uploads are kept only when
+  `CHECK_MENTOR_KEEP_UPLOADS=1`; otherwise the converted/stored files remain
+  available but already-cleaned uploads cannot be recovered.
+- **HTTPS**: terminate TLS at your reverse proxy, enable
+  `CHECK_MENTOR_REQUIRE_HTTPS=1`, and set `FORWARDED_ALLOW_IPS` to the proxy's
+  address. Do not use `*` on a publicly reachable socket. HSTS is emitted on
+  HTTPS responses.
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /` | Upload UI and teacher gallery |
-| `GET /healthz` | Liveness probe |
-| `GET /api/teachers` | Teachers with report/dashboard availability |
-| `POST /api/analyze` | Multipart upload (`files`, `teacher`, `test_mode`, `language`, `use_mineru`) → job |
-| `GET /api/jobs/{id}` | Job status, counts, artifact links |
+| `GET /login`, `POST /login` | Login form / credential + optional TOTP submission |
+| `POST /logout` | Revoke the current session (CSRF-protected) |
+| `GET /` | Teacher homepage gallery (dashboard-style landing page) + upload/queue UI |
+| `GET /healthz` | Liveness probe (public) |
+| `GET /api/teachers` | Teachers with approval flag, homepage/report/dashboard availability |
+| `POST /api/teachers/{teacher}/homepage` | Queue AI generation of the unofficial homepage from existing `data/<teacher>` |
+| `POST /api/homepages/rebuild` | Admin: queue homepage regeneration for every teacher under `data/` |
+| `POST /api/teachers/{teacher}/status` | Admin sets whether a teacher profile is approved (`approved`) |
+| `DELETE /api/teachers/{teacher}` | Admin deletes a teacher profile and its data, report, dashboard, review records, and jobs (body `{"confirm": "<teacher name>"}`) |
+| `POST /api/analyze` | Multipart upload (`files`, `teacher`, `test_mode`, `language`, `use_mineru`) → one job |
+| `POST /api/analyze/batch` | Batch upload: each file becomes an independent queued job (only single-file batches may set `teacher`) |
+| `GET /api/queue` | Queue snapshot: running jobs, queued jobs with positions, recent completions |
+| `GET /api/jobs/{id}` | Job status, queue position, counts, artifact links |
 | `POST /api/teachers/{teacher}/generate` | One-click regeneration from existing `data/<teacher>` (no re-upload) |
-| `GET /review/{teacher}` | Submission × report review page with the generate button |
-| `GET /dashboard/{teacher}` | Self-contained visual dashboard (generated on demand) |
-| `GET /report/{teacher}` | Rendered Markdown report |
+| `GET /review/{teacher}` | Submission × report review page with generate and change proposals |
+| `POST /api/reviews/{teacher}/comments` | Submit a review comment (visible to all logged-in users) |
+| `POST /api/reviews/{teacher}/changes` | Reviewer proposes a report change (append or replace) |
+| `GET /api/reviews/changes` | Admin lists all change proposals (pending by default) |
+| `POST /api/reviews/changes/{id}/apply` | Admin approves and applies a change (writes the report, keeps a backup) |
+| `POST /api/reviews/changes/{id}/reject` | Admin rejects a change (report unchanged) |
+| `GET /api/reviews/{teacher}/files` | Reviewers/admins list stored files, job records, and retained uploads |
+| `GET /api/reviews/{teacher}/files/download` | View/download a listed file (`scope=data` or `scope=upload` + `job`) |
+| `GET /home/{teacher}` | Unofficial AI homepage (rule-based fallback on first request) |
+| `GET /dashboard/{teacher}` | Self-contained visual data dashboard (generated on demand) |
+| `GET /report/{teacher}` | Rendered official Markdown report |
 | `GET /report/{teacher}/download` | Download the Markdown source |
 
 Operational behavior:
 
-- Jobs run one at a time in a `ThreadPoolExecutor`; state is persisted under
-  `<workspace>/runtime/jobs/`, so status survives a restart.
-- `CHECK_MENTOR_API_TOKEN` protects upload, job, review, and regenerate APIs.
-  The review page also accepts `?token=...` for browser access. Dashboard and
-  report routes are read-only and intentionally public for sharing; put the
-  whole service behind TLS and proxy-level auth if the data is private.
+- **Deleting a teacher profile**: an admin clicks “Delete” in the teacher list
+  and types the teacher name to confirm. This removes `data/<teacher>`, the
+  homepage/report/dashboard/run summaries, logs, analysis caches, review
+  comments, change proposals, approval status, job records, and retained
+  uploads. Deletion is rejected while a job for that teacher is queued or
+  running.
+- **Homepage generation** is a separate queued job kind (`homepage`). It can run
+  alongside report generation for other teachers but not for the same teacher.
+  The landing page shows a card gallery; admins also get “重建全部主页”, which
+  queues a homepage job for every teacher directory. Homepage content is cached
+  and only regenerated when explicitly requested (`refresh`), while the
+  rule-based fallback keeps `/home/<teacher>` available without a model.
+- Jobs are queued in submission order in a `ThreadPoolExecutor`; state is
+  persisted under `<workspace>/runtime/jobs/`, so status survives a restart
+  (unfinished jobs are marked failed after a restart and must be resubmitted).
+- The home page has a queue panel that refreshes every 2 seconds and shows the
+  running job, queue positions, and recent completions. `GET /api/queue`
+  exposes the same snapshot.
+- **Batch upload**: choose batch mode in the upload form and each file becomes
+  an independent submission that derives its own teacher name and joins the
+  queue. A batch request is limited to `CHECK_MENTOR_MAX_BATCH_FILES` files and
+  `CHECK_MENTOR_MAX_BATCH_MB` in total.
+- All pages, reports, dashboards, review views, and job APIs are behind the same
+  login; sharing a report means sharing a login or placing the service behind
+  an additional proxy-level allowlist.
+- **Change proposals**: reviewers can propose an append-to-report or
+  replace-original-text change. Proposals appear in the admin's pending list
+  (also on the home page). Only an admin can approve and apply a change; the
+  report is backed up under `<workspace>/runtime/reviews/backups/` first.
+  Replace mode requires the original fragment to occur exactly once; rejected
+  changes never modify the report.
 - Upload file names are sanitized, teacher names are validated, and the total
   request size is capped by `CHECK_MENTOR_MAX_UPLOAD_MB`.
 - Generated artifacts live in `output/` under the workspace; the service creates
@@ -419,9 +771,13 @@ Operational behavior:
 ### Docker
 
 ```bash
-cp .env.example .env        # fill in OPENAI_API_KEY and optionally the API token
+cp .env.example .env        # fill in OPENAI_API_KEY and auth settings
 docker compose up -d --build
 docker compose logs -f
+
+# create the first admin inside the container (interactive)
+docker compose exec check-mentor python -m core.auth \
+  --workspace /app/workspace add-user admin --admin
 ```
 
 The app is exposed on `http://localhost:8000` (override with
@@ -450,6 +806,12 @@ example.com {
     reverse_proxy 127.0.0.1:8000
 }
 ```
+
+Set `CHECK_MENTOR_REQUIRE_HTTPS=1`, `CHECK_MENTOR_SECURE_COOKIES=1`, bind the app
+to loopback (`HOST=127.0.0.1`, the default in `server.py` deployments), and set
+`FORWARDED_ALLOW_IPS` to the proxy address (`127.0.0.1` for the Caddy example).
+The proxy should send `X-Forwarded-Proto`, `X-Forwarded-For`, and `Host`. Never
+expose the Uvicorn port directly while trusting forwarded headers from `*`.
 
 Run **one** application worker per container: the job queue is in-process. To
 scale horizontally, replace the executor in `core/webapp.py` with an external
@@ -502,18 +864,25 @@ python main.py gui
 
 ```
 Check-Mentor-finnal/
-├── main.py                    # CLI entry point (analyze / pdf / dashboard / run / gui)
+├── main.py                    # CLI entry point (analyze / pdf / homepage / dashboard / run / gui)
 ├── server.py                  # FastAPI production entry point
+├── config/
+│   └── prompts.yaml           # All LLM prompts (rules / messages / templates)
 ├── core/
+│   ├── prompt_config.py       # Prompt config loader and placeholder renderer
 │   ├── ingestion.py           # Input adapters, PDF parsing, metadata enrichment
+│   ├── auth.py                # Login sessions, scrypt/TOTP, lockout, audit, CLI
 │   ├── auto_report.py         # PDF -> normalized data -> report
 │   ├── paper_fetch.py         # DOI / arXiv -> open-access PDF + abstract
+│   ├── homepage.py            # Unofficial AI teacher homepage (separate from report)
+│   ├── title_repair.py        # Repair DOI/filename-style paper titles
+│   ├── report_writer.py       # Structured facts -> target-language report
 │   ├── dashboard.py           # Self-contained HTML dashboard
 │   ├── review.py              # Submission snapshot × report coverage review
 │   ├── webapp.py              # Web UI, upload/job APIs, auth, job store
 │   ├── workflow_orchestrator.py
-│   ├── workflows/             # Three analysis workflows + shared base
-│   ├── final_analysis.py      # Synthesis and translation
+│   ├── workflows/             # Two analysis workflows + shared base
+│   ├── final_analysis.py      # Synthesis, report writing, deterministic fallback
 │   ├── metadata_manager.py
 │   ├── report.py
 │   ├── llm.py                 # LLM factory (front / final / fallback / Gemini)
@@ -544,23 +913,33 @@ python -m pytest -q
 
 The suite covers input adapters, alternate submission schemas and `summary.md`
 fallback, identifier extraction, deduplication, metadata handling, public web
-research (with fake HTTP), smart truncation, batch runs, dashboard rendering,
+research and the full publication catalog (with fake HTTP), smart truncation,
+batch runs, dashboard rendering,
 submission snapshots and report-coverage review, web-service
-routes/auth/uploads/jobs/regeneration, and the end-to-end PDF → report wiring
-with a mocked orchestrator. No API calls are made.
+routes/uploads/jobs/regeneration, teacher-profile deletion, batch uploads and queue positions,
+reviewer change proposals (apply/reject/backup), login/session/CSRF/TOTP/
+lockout/audit and token-mode access control, and the end-to-end PDF → report
+wiring with a mocked orchestrator. No API calls are made.
 
 ## Security
 
 - Credentials are read from `.env` only; no keys are hardcoded in the source.
 - `.env`, user data, and generated reports are git-ignored.
 - Public web research is opt-out (`WEB_RESEARCH=0`) and only contacts OpenAlex /
-  Tavily; it never reads local files other than the paper list and cache.
+  Tavily. The full publication catalog is separately opt-out
+  (`PUBLICATION_CATALOG=0`) and only contacts OpenAlex / Crossref / Semantic
+  Scholar / ORCID. Neither reads local files other than the paper list and cache.
 - The web service sanitizes upload names and teacher names, enforces an upload
-  size cap, and supports `CHECK_MENTOR_API_TOKEN` for upload, job, review, and
-  regenerate APIs. The review page shows the teacher's original submission, so
-  when the token is enabled it requires `?token=` or a Bearer header. Dashboard
-  and report pages are read-only; put the service behind TLS and proxy-level auth
-  if those artifacts are private.
+  size cap, and protects every page/API with server-side login sessions by
+  default. Passwords are stored as salted scrypt hashes; session tokens are
+  stored as SHA-256 digests; cookies are HttpOnly/SameSite/Secure on HTTPS.
+  Login is rate-limited and locked out per account and per IP; write requests
+  require CSRF tokens; CSP, HSTS, `X-Frame-Options: DENY`, and related headers
+  are applied to responses. Audit events are written to
+  `<workspace>/runtime/auth/audit.jsonl`.
+- Run behind TLS, set `CHECK_MENTOR_REQUIRE_HTTPS=1`, and restrict
+  `FORWARDED_ALLOW_IPS` to your reverse proxy. Do not expose the app worker
+  directly to the public internet.
 - Cross-check before publishing: `git grep -nE "(sk-|AIza)[A-Za-z0-9_-]{16,}"`.
 
 ## License
