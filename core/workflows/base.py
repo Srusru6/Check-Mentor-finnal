@@ -16,10 +16,21 @@ from langchain_core.exceptions import OutputParserException
 from langchain_core.output_parsers import JsonOutputParser
 from langchain_core.prompts import ChatPromptTemplate
 
+from ..prompt_config import get_prompt, get_value
+
 # 单篇论文送入 LLM 的最大字符数
 MAX_PAPER_CHARS = 12000
 # 参与综合的论文数超过该值时，先聚类再按主题采样代表作
 CLUSTER_THRESHOLD = 10
+
+# 所有提示词集中在 config/prompts.yaml；这里保留常量供工作流拼装使用。
+# 所有工作流提示词统一用英文，并要求中间分析结果也用英文输出；
+# 最终报告与 Dashboard 会在流程末尾统一翻译为目标语言。
+ENGLISH_OUTPUT_RULES = get_value("rules.english_output")
+
+# 官方报告只陈述研究事实，不评价教师本人。该规则会随 requirements_block
+# 注入三条工作流的综合提示词，最终翻译阶段还会再次执行。
+OFFICIAL_REPORT_STYLE_RULES = get_value("rules.official_report_style")
 
 
 def print_section_header(title: str, level: int = 1):
@@ -94,20 +105,15 @@ class BaseWorkflow:
         self.cache = None
 
     def requirements_block(self, limit: int = 5000) -> str:
-        """提示词中的最高优先级段落：教师要求 + 论文证据优先级说明。"""
+        """提示词中的最高优先级段落：教师要求 + 论文证据优先级说明（全英文）。"""
         if not self.teacher_requirements:
-            return (
-                "**TEACHER REQUIREMENTS (PRIORITY 1 — HIGHEST):** "
-                "教师未额外填写要求；以论文信息为事实依据，不得臆造。\n\n"
-                "**PAPER INFORMATION (PRIORITY 2 — FACTUAL BASIS):** "
-                "下列分析结果必须作为事实依据，不得臆造。\n"
+            block = get_value("rules.requirements_without")
+        else:
+            block = get_value(
+                "rules.requirements_with",
+                requirements=self.teacher_requirements[:limit],
             )
-        return (
-            "**TEACHER REQUIREMENTS (PRIORITY 1 — HIGHEST; MUST FOLLOW, NEVER CONTRADICT):**\n"
-            f"{self.teacher_requirements[:limit]}\n\n"
-            "**PAPER INFORMATION (PRIORITY 2 — MUST BE USED AS THE FACTUAL BASIS):**\n"
-            "All claims below must be grounded in the provided papers; do not invent facts.\n"
-        )
+        return block + "\n\n" + ENGLISH_OUTPUT_RULES + "\n\n" + OFFICIAL_REPORT_STYLE_RULES
 
     def _load_paper_content(self, file_path: str) -> str:
         """加载指定路径的 Markdown 文件内容。"""
@@ -177,15 +183,21 @@ class BaseWorkflow:
             for p in papers
         ]
 
+        paper_info_json = json.dumps(paper_info, indent=2, ensure_ascii=False)
         prompt = ChatPromptTemplate.from_messages([
             ("system", system_prompt),
-            ("user", "Here is the list of papers to cluster:\n\n{paper_info_json}")
+            (
+                "user",
+                get_prompt(
+                    "templates.base.cluster_user",
+                    paper_info_json=paper_info_json,
+                ),
+            ),
         ])
         chain = prompt | self.llm | JsonOutputParser()
 
         try:
-            paper_info_json = json.dumps(paper_info, indent=2, ensure_ascii=False)
-            return chain.invoke({"paper_info_json": paper_info_json})
+            return chain.invoke({})
         except Exception as e:
             print(f"    ⚠️ Error during LLM clustering: {e}")
             return {fallback_label: [p["title"] for p in papers]}

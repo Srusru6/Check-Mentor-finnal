@@ -22,12 +22,14 @@ from langchain_core.exceptions import OutputParserException
 from .base import (
     BaseWorkflow,
     CLUSTER_THRESHOLD,
+    ENGLISH_OUTPUT_RULES,
     MAX_PAPER_CHARS,
     format_metadata_context,
     inject_link_metadata,
     paper_age_years,
 )
 from .cache_manager import CacheManager
+from ..prompt_config import get_messages, get_prompt
 from ..text_utils import smart_truncate
 
 
@@ -61,20 +63,16 @@ class ContributionWorkflow(BaseWorkflow):
 
             metadata_context += recency_note
         
-        prompt = ChatPromptTemplate.from_messages([
-            ("system", """You are an expert academic analyst. Your task is to extract the key information from a research paper.
-Provide a JSON response with the following structure:
-{{
-  "research_area": "<The primary research area or sub-field of this paper, e.g., 'Quantum Computing', 'Photonic Integrated Circuits'>",
-  "core_contribution": "<A concise, one-sentence summary of the paper's main contribution.>"
-}}"""),
-            ("user", "Please analyze the following paper content and provide the structured JSON output:{metadata_context}\n\n---\n{paper_content}\n---")
-        ])
-        
-        analysis_result = self._invoke_json_with_fallback(prompt, {
-            "paper_content": smart_truncate(paper_content, MAX_PAPER_CHARS),
-            "metadata_context": metadata_context
-        })
+        prompt = ChatPromptTemplate.from_messages(
+            get_messages(
+                "messages.workflows.contribution.paper_analysis",
+                english_output_rules=ENGLISH_OUTPUT_RULES,
+                paper_content=smart_truncate(paper_content, MAX_PAPER_CHARS),
+                metadata_context=metadata_context,
+            )
+        )
+
+        analysis_result = self._invoke_json_with_fallback(prompt, {})
         # 在进度条模式下，单个请求的延迟可以适当缩短或移除，
         # 因为总体速率由循环控制
         # time.sleep(1) 
@@ -87,26 +85,10 @@ Provide a JSON response with the following structure:
         """
         print("    -> High-quality paper count exceeds threshold. Performing LLM-based semantic clustering...")
 
-        system_prompt = """You are a senior research analyst. You have been given a list of papers, each with its title, research area, and core contribution. Your task is to group these papers into 3-5 high-level research themes based on the **semantic similarity** of their research areas and contributions.
-
-Your task is **clustering, not summarization**.
-
-The output MUST be a valid JSON object where:
-- Each KEY is a concise, descriptive name for a research theme you identified (e.g., "Quantum Photonic Integration", "Topological Quantum Computing").
-- Each VALUE is a list of paper titles that belong to that theme.
-
-Example Input:
-[
-  {{"title": "Paper A", "research_area": "Quantum Computing", "core_contribution": "scalable quantum entanglement"}},
-  {{"title": "Paper B", "research_area": "Quantum Optics", "core_contribution": "multi-photon entangled states"}},
-  {{"title": "Paper C", "research_area": "Photonic Chips", "core_contribution": "topological protection on chips"}}
-]
-
-Example Output:
-{{
-  "Quantum Entanglement": ["Paper A", "Paper B"],
-  "Topological Photonics": ["Paper C"]
-}}"""
+        system_prompt = get_prompt(
+            "messages.workflows.contribution.clustering.system",
+            english_output_rules=ENGLISH_OUTPUT_RULES,
+        )
 
         return self._cluster_by_llm(
             papers,
@@ -115,12 +97,110 @@ Example Output:
             fallback_label="All Papers",
         )
 
-    def _synthesize_results(self, all_analyses: List[Dict[str, Any]]) -> Dict[str, Any]:
+    @staticmethod
+    def _analysis_key(analysis: Dict[str, Any]) -> str:
+        return str(
+            analysis.get("paper_id")
+            or analysis.get("title")
+            or id(analysis)
+        )
+
+    def _format_secondary_context(
+        self,
+        all_analyses: List[Dict[str, Any]],
+        detailed_analyses: List[Dict[str, Any]],
+        publication_catalog: Dict[str, Any] | None,
+        bohrium_profile: Dict[str, Any] | None = None,
+    ) -> str:
+        """把未进入详细综合的论文与公开记录压成次要信息。
+
+        次要信息只用于拓宽画像（长期轨迹、发表平台、影响力），不能替代
+        教师提交论文的全文分析。
+        """
+        blocks: list[str] = []
+        detailed_keys = {self._analysis_key(item) for item in detailed_analyses}
+        extras = [
+            item for item in all_analyses
+            if self._analysis_key(item) not in detailed_keys
+        ]
+        if extras:
+            lines = [
+                "**ADDITIONAL TEACHER-SUBMITTED WORKS (secondary; brief analyses):**"
+            ]
+            for analysis in extras:
+                title = str(analysis.get("title") or "Untitled").strip()
+                area = str(analysis.get("research_area") or "N/A").strip()
+                contribution = str(
+                    analysis.get("core_contribution") or "N/A"
+                ).strip()
+                contribution = smart_truncate(contribution, 260)
+                lines.append(
+                    f"- {title} — Research Area: {area}; "
+                    f"Core Contribution: {contribution}"
+                )
+            blocks.append("\n".join(lines))
+
+        try:
+            from ..publication_catalog import (
+                catalog_representative_papers,
+                format_catalog_for_prompt,
+                format_papers_for_prompt,
+                publication_title_key,
+            )
+
+            analyzed_keys = {
+                publication_title_key(item.get("title"))
+                for item in all_analyses
+                if publication_title_key(item.get("title"))
+            }
+            unanalyzed = [
+                paper
+                for paper in catalog_representative_papers(publication_catalog)
+                if publication_title_key(paper.get("title")) not in analyzed_keys
+            ]
+            if unanalyzed:
+                list_text = format_papers_for_prompt(
+                    unanalyzed,
+                    "**TEACHER-SUBMITTED REPRESENTATIVE WORKS WITHOUT FULL-TEXT "
+                    "ANALYSIS (secondary; important representative works, but only "
+                    "title/venue metadata is available):**",
+                    limit=60,
+                    max_chars=4000,
+                )
+                if list_text:
+                    blocks.append(list_text)
+
+            catalog_text = format_catalog_for_prompt(publication_catalog)
+        except Exception:
+            catalog_text = ""
+        if catalog_text:
+            blocks.append(
+                "**PUBLIC PUBLICATION RECORD (secondary; external sources):**\n"
+                + catalog_text
+            )
+
+        try:
+            from ..bohrium import format_bohrium_for_prompt
+
+            bohrium_text = format_bohrium_for_prompt(bohrium_profile)
+        except Exception:
+            bohrium_text = ""
+        if bohrium_text:
+            blocks.append(bohrium_text)
+        return "\n\n".join(blocks)
+
+    def _synthesize_results(
+        self,
+        all_analyses: List[Dict[str, Any]],
+        publication_catalog: Dict[str, Any] | None = None,
+        bohrium_profile: Dict[str, Any] | None = None,
+    ) -> Dict[str, Any]:
         """
         将所有论文的分析结果综合成一个总的、对本科生友好的报告。
-        
+
         现在会考虑论文的时效性权重：更新的论文在综合时会被给予更多关注。
-        如果论文过多，会进行聚类和代表性采样。
+        如果论文过多，会进行聚类和代表性采样；未被选入详细综合的论文会以
+        精简条目作为次要信息一并送入总结模型，保证全部论文都参与画像生成。
         """
         # 过滤掉分析失败的论文
         valid_analyses = [analysis for analysis in all_analyses if "error" not in analysis]
@@ -139,33 +219,42 @@ Example Output:
                 score += 0.3 
             return score
         
-        sorted_analyses = sorted(valid_analyses, key=get_priority_score, reverse=True)
-        
+        all_sorted = sorted(valid_analyses, key=get_priority_score, reverse=True)
+
         # 如果论文过多，进行聚类和代表性采样
-        if len(sorted_analyses) > CLUSTER_THRESHOLD:
-            print(f"    -> Found {len(sorted_analyses)} papers. Performing clustering and representative sampling...")
+        detailed_analyses = all_sorted
+        if len(all_sorted) > CLUSTER_THRESHOLD:
+            print(f"    -> Found {len(all_sorted)} papers. Performing clustering and representative sampling...")
 
             # 1. LLM语义聚类
-            clusters = self._cluster_papers_by_llm(sorted_analyses)
+            clusters = self._cluster_papers_by_llm(all_sorted)
 
             # 2. 代表性提取：从每个主题中选择优先级最高的论文（按 paper_id 去重）
             final_papers_for_synthesis = self._select_representatives(
-                sorted_analyses, clusters, get_priority_score
+                all_sorted, clusters, get_priority_score
             )
             print(f"    -> Clustered into {len(clusters)} themes. Selected {len(final_papers_for_synthesis)} representative papers for synthesis.")
-            sorted_analyses = final_papers_for_synthesis
+            detailed_analyses = final_papers_for_synthesis
         else:
-            print(f"    -> Number of papers ({len(sorted_analyses)}) is manageable. Using all for synthesis.")
-        
+            print(f"    -> Number of papers ({len(all_sorted)}) is manageable. Using all for synthesis.")
+
         # 构建分析文本，包含时效性和来源信息
         analysis_parts = []
-        for i, analysis in enumerate(sorted_analyses):
+        for i, analysis in enumerate(detailed_analyses):
             paper_text = f"Paper {i+1}:\n- Research Area: {analysis.get('research_area', 'N/A')}\n- Core Contribution: {analysis.get('core_contribution', 'N/A')}"
-            
-            # 来源标记
-            if analysis.get('source_type') == 'primary':
-                paper_text += f"\n- **Status: CORE REPRESENTATIVE WORK** (High Priority - This is a key paper)"
-            
+
+            # 来源标记：教师提交清单中的论文都是重要代表作
+            if analysis.get('representative', True):
+                paper_text += (
+                    "\n- **Status: IMPORTANT REPRESENTATIVE WORK** "
+                    "(teacher-submitted; High Priority - This is a key paper)"
+                )
+            elif analysis.get('source_type') == 'primary':
+                paper_text += (
+                    "\n- **Status: CORE REPRESENTATIVE WORK** "
+                    "(High Priority - This is a key paper)"
+                )
+
             # 如果有时效性信息，添加权重提示
             recency_score = analysis.get('recency_score')
             if recency_score is not None and recency_score != 0.5:  # 0.5是默认值
@@ -175,66 +264,32 @@ Example Output:
                     paper_text += f"\n- **Recency Weight: MEDIUM-HIGH** (relatively recent work)"
                 elif recency_score < 0.3:
                     paper_text += f"\n- **Recency Weight: LOW** (older foundational work)"
-            
+
             analysis_parts.append(paper_text)
-        
+
         analysis_text = "\n\n".join(analysis_parts)
+        secondary_text = self._format_secondary_context(
+            all_sorted,
+            detailed_analyses,
+            publication_catalog,
+            bohrium_profile=bohrium_profile,
+        )
 
-        prompt = ChatPromptTemplate.from_messages([
-            ("system", """{requirements_block}
-You are a pragmatic and knowledgeable academic mentor, tasked with writing a summary of a professor's research for a bright, motivated undergraduate student.
-
-**Your Goal:** Transform a list of individual paper analyses into a coherent, educational, and grounded narrative.
-**Your Audience:** A smart undergraduate who is familiar with basic concepts but needs a clear guide to this specific field.
-
-**CRITICAL STYLE GUIDELINES:**
-1.  **Natural Flow:** Do NOT write a disjointed list of facts. Use transition words (e.g., "Furthermore," "Specifically," "Building on this") to connect ideas smoothly. The text should read like a thoughtful email from a mentor, not a robot-generated report.
-2.  **NO HYPE / NO FLUFF:** Strictly avoid exaggerated adjectives like "revolutionary," "unprecedented," or "miraculous." Do not sound like a marketing brochure. Be objective. Instead of saying "He made a groundbreaking discovery," say "He demonstrated [X] for the first time" or "He proposed a method to solve [Y]."
-3.  **Clarity over Jargon:** Explain *why* something is done before saying *what* was done.
-
-**IMPORTANT - Weighting Instructions**: 
-- **CORE REPRESENTATIVE WORK**: Papers marked with this status are the professor's most important contributions (e.g., PRD, PRL papers). You MUST prioritize these papers in your summary. Ensure their contributions are highlighted prominently.
-- **Recency Weight**: Focus the narrative on "HIGH" or "MEDIUM-HIGH" recency papers to reflect current interests. Use older papers only for context.
-
-**Key Instructions:**
-
-1.  **Content - Section 1: Research Directions (What they do):**
-    *   If teacher requirements list research directions, use them as the authoritative framing and keep every listed direction; otherwise identify 3-5 primary research themes from the papers.
-    *   For each theme, write a fluid paragraph. Start with the *problem* or *goal*, then describe the *approach*.
-    *   **"Prudent Explanation":** If you use a specialized term (e.g., "topological photonics"), briefly explain it in simple terms within parentheses, but only if you are sure. If unsure, use the term as is.
-
-2.  **Content - Section 2: Contribution Summary (The Big Picture):**
-    *   Synthesize the individual contributions into a single, flowing narrative (approx. 300-400 words).
-    *   **Focus on Concrete Achievements:** What specific problem did they solve? What new capability did they unlock?
-    *   **Connect the Dots:** How do these different papers fit together? Is there a central philosophy or methodology?
-    *   **Impact:** Describe the impact in terms of scientific progress (e.g., "This work allows for more stable quantum bits"), not just prestige.
-
-**Output Format:**
-You MUST provide a JSON response with a `research_directions` key (a list of strings) and a `contribution_summary` key (a single string).
-
-{{
-  "research_directions": [
-    "<Paragraph for Direction 1>",
-    "<Paragraph for Direction 2>",
-    ...
-  ],
-  "contribution_summary": "<The overall summary paragraph. Fluid, objective, and educational.>"
-}}"""),
-            ("user", "Based on the following analyses of the professor's papers, please generate the structured summary:\n\n---\n{analysis_text}\n---")
-        ])
+        prompt = ChatPromptTemplate.from_messages(
+            get_messages(
+                "messages.workflows.contribution.synthesis",
+                requirements_block=self.requirements_block(),
+                analysis_text=analysis_text,
+                secondary_text=secondary_text,
+            )
+        )
 
         # 分离LLM调用和解析
         parser = JsonOutputParser()
 
         # 尝试使用 Gemini (如果配置了)；失败或未配置时回退主 LLM
         try:
-            raw_output_obj = self._synthesize_with_gemini_first(
-                prompt,
-                {
-                    "analysis_text": analysis_text,
-                    "requirements_block": self.requirements_block(),
-                },
-            )
+            raw_output_obj = self._synthesize_with_gemini_first(prompt, {})
         except Exception as e:
             print(f"    🔴 Critical Error: Main LLM synthesis also failed: {e}")
             return {
@@ -278,9 +333,21 @@ You MUST provide a JSON response with a `research_directions` key (a list of str
                 "contribution_summary": f"An unexpected error occurred. Reason: {str(e)}"
             }
 
-    def run(self, professor_name: str, main_papers: List[Dict[str, Any]]) -> Dict[str, Any]:
+    def run(
+        self,
+        professor_name: str,
+        main_papers: List[Dict[str, Any]],
+        publication_catalog: Dict[str, Any] | None = None,
+        bohrium_profile: Dict[str, Any] | None = None,
+    ) -> Dict[str, Any]:
         """
         执行分析教授核心贡献的完整流程。
+
+        Args:
+            publication_catalog: 教师公开发表记录（可选）。其中未提交全文的
+                论文会作为次要信息加入总结提示词，并用于 Dashboard 统计。
+            bohrium_profile: Bohrium 公开学者档案（可选），作为研究方向与
+                发表平台的次要信息。
         """
         self.cache = CacheManager(professor_name, "contribution_analysis")
         print(f"  -> Running ContributionWorkflow on {len(main_papers)} main papers.")
@@ -288,7 +355,7 @@ You MUST provide a JSON response with a `research_directions` key (a list of str
         if not main_papers:
             print("  -> No main papers provided. Skipping workflow.")
             return {
-                "summary": "没有提供教授的代表作，无法分析其核心贡献。",
+                "summary": "No representative papers were provided; the core contributions cannot be analyzed.",
                 "research_areas": [],
                 "key_contributions": []
             }
@@ -344,30 +411,41 @@ You MUST provide a JSON response with a `research_directions` key (a list of str
                 # 如果论文有时效性得分，也包含进去
                 if 'recency_score' in paper:
                     single_analysis['recency_score'] = paper['recency_score']
-                
+
                 # 缓存完整的对象
                 self.cache.set(paper_id, single_analysis)
                 time.sleep(1) # 在成功调用后保留延迟，避免API超速
 
+            # 教师提交清单中的论文都是重要代表作（旧缓存也补齐该标记）
+            single_analysis['representative'] = bool(
+                paper.get('representative', True)
+            )
             all_single_analyses.append(single_analysis)
 
         # 检查是否有任何论文被成功分析
         if not all_single_analyses:
             print("  -> No papers were successfully analyzed. Skipping synthesis.")
             return {
-                "summary": "所有论文均未能成功分析，无法生成总结。",
+                "summary": "None of the papers could be analyzed successfully; no summary can be generated.",
                 "research_areas": [],
                 "key_contributions": []
             }
 
-        # 步骤2: 综合所有分析结果
+        # 步骤2: 综合所有分析结果（公开记录作为次要信息）
         print("\n    -> Synthesizing all results...")
-        final_summary = self._synthesize_results(all_single_analyses)
+        final_summary = self._synthesize_results(
+            all_single_analyses,
+            publication_catalog=publication_catalog,
+            bohrium_profile=bohrium_profile,
+        )
 
         # 步骤3: 格式化最终输出
         return {
             "research_directions": final_summary.get("research_directions", []),
-            "contribution_summary": final_summary.get("contribution_summary", "未能生成核心贡献总结。"),
+            "contribution_summary": final_summary.get(
+                "contribution_summary",
+                "No contribution summary could be generated.",
+            ),
             "analyzed_papers": all_single_analyses,  # Return full objects to include metadata like DOI/URL
             "key_contributions": [
                 {

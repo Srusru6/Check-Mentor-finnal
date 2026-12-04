@@ -3,6 +3,8 @@ import json
 from typing import List, Dict, Any
 from pathlib import Path
 from langchain_core.prompts import ChatPromptTemplate
+
+from .prompt_config import get_prompt
 from langchain_core.output_parsers import JsonOutputParser
 
 from .llm import create_department_llm
@@ -69,29 +71,21 @@ class DepartmentAnalyzer:
         """
         print("\n--- Step 1: Extracting Research Problems ---")
         
-        prompt = ChatPromptTemplate.from_template("""
-        You are an expert academic analyst.
-        
-        Analyze the following research summary for professor {name}.
-        Extract 3-5 specific "Research Problems" or "Scientific Questions" they are working on.
-        
-        Rules:
-        1. Focus on the *problem* (e.g., "Origin of Neutrino Mass"), not just the field ("Particle Physics").
-        2. Be specific but concise (5-10 words per problem).
-        3. Return ONLY a JSON list of strings.
-        
-        Research Summary:
-        {summary}
-        """)
-        
         results = {}
         parser = JsonOutputParser()
-        chain = prompt | self.llm | parser
-        
+
         for name, summary in professor_data.items():
             print(f"Processing {name}...")
             try:
-                problems = chain.invoke({"name": name, "summary": summary})
+                prompt = ChatPromptTemplate.from_template(
+                    get_prompt(
+                        "templates.department.problem_extraction",
+                        name=name,
+                        summary=summary,
+                    )
+                )
+                chain = prompt | self.llm | parser
+                problems = chain.invoke({})
                 results[name] = problems
             except Exception as e:
                 print(f"Error extracting problems for {name}: {e}")
@@ -110,39 +104,18 @@ class DepartmentAnalyzer:
         for name, problems in all_problems.items():
             problem_list_text += f"{name}: {', '.join(problems)}\n"
             
-        prompt = ChatPromptTemplate.from_template("""
-        You are a Senior Research Strategist.
-        
-        Here is a list of research problems worked on by professors in a department:
-        
-        {problem_list}
-        
-        Your task:
-        1. Analyze these problems to identify 3-6 major "Research Themes" or "Clusters" that define this department.
-        2. For each theme, provide:
-           - A **Bilingual Title** (e.g., "高能唯象学 (High Energy Phenomenology)")
-           - A **Bilingual Description**: Write the description in **Chinese**, but MUST keep key scientific terms in English or use the format "中文术语 (English Term)" to ensure accuracy.
-           - A list of "Associated Professors" (based on the input list).
-        3. Also provide a **Bilingual Department Summary** (one sentence in Chinese, followed by one sentence in English).
-        
-        Return the result as a JSON object with the following structure:
-        {{
-            "department_summary": "中文总结。English summary.",
-            "themes": [
-                {{
-                    "title": "中文标题 (English Title)",
-                    "description": "中文描述，包含 English Terms。",
-                    "professors": ["Name1", "Name2"]
-                }}
-            ]
-        }}
-        """)
+        prompt = ChatPromptTemplate.from_template(
+            get_prompt(
+                "templates.department.theme_clustering",
+                problem_list=problem_list_text,
+            )
+        )
         
         parser = JsonOutputParser()
         chain = prompt | self.llm | parser
         
         try:
-            return chain.invoke({"problem_list": problem_list_text})
+            return chain.invoke({})
         except Exception as e:
             print(f"Error clustering themes: {e}")
             return {}

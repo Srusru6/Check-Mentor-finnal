@@ -19,6 +19,7 @@ from langchain_core.output_parsers import JsonOutputParser
 from .base import (
     BaseWorkflow,
     CLUSTER_THRESHOLD,
+    ENGLISH_OUTPUT_RULES,
     MAX_PAPER_CHARS,
     format_metadata_context,
     inject_link_metadata,
@@ -26,6 +27,7 @@ from .base import (
     print_section_header,
 )
 from .cache_manager import CacheManager
+from ..prompt_config import get_messages, get_prompt
 from ..text_utils import smart_truncate
 
 
@@ -64,76 +66,17 @@ class FieldProblemsWorkflow(BaseWorkflow):
                     elif age >= 10:
                         temporal_instruction = "\n\n**TEMPORAL CONTEXT**: This is an older paper. While it may be foundational, be careful when using it to assess the field's CURRENT priorities. It's more valuable for historical context than for identifying today's hot topics."
         
-        prompt = ChatPromptTemplate.from_messages([
-            ("system", """You are a research analyst tasked with identifying papers that best reveal **what problems a research field cares about**. Your goal is NOT to judge academic quality, but to assess how well each paper helps us understand the field's current priorities, challenges, and directions.
+        prompt = ChatPromptTemplate.from_messages(
+            get_messages(
+                "messages.workflows.field.paper_analysis",
+                english_output_rules=ENGLISH_OUTPUT_RULES,
+                paper_content=smart_truncate(paper_content, MAX_PAPER_CHARS),
+                metadata_context=metadata_context,
+                temporal_instruction=temporal_instruction,
+            )
+        )
 
-**CONTEXT**: We are analyzing a collection of high-quality papers to answer: "What are the hot topics and core problems in this field?" Some papers are better "informants" than others for this purpose.
-
-**CRITICAL INSIGHT**: Review papers and perspective articles are often MORE valuable for our purpose than individual research papers, because they:
-- Synthesize multiple research directions
-- Explain historical context and motivations
-- Map out the field's structure and connections
-- Identify open challenges and future trends
-
-**Scoring Philosophy**: Use the FULL 0.00-1.00 range. Think: "How much does this paper help me understand the field's priorities?"
-- **0.9-1.0**: Exceptional field guide (e.g., comprehensive review that maps the entire landscape)
-- **0.7-0.8**: Strong informant (e.g., breakthrough work that defines a new direction, or excellent topical review)
-- **0.5-0.6**: Useful contributor (e.g., solid work on a recognized problem)
-- **0.3-0.4**: Narrow focus (e.g., incremental advance on a sub-problem)
-- **0.0-0.2**: Limited insight (e.g., too specialized or peripheral)
-
-**Evaluate on FOUR dimensions:**
-
-**1. Significance (Weight: 30%)**: How central is the problem to the field's current priorities?
-- **0.9-1.0**: Addresses a grand challenge that defines the field (e.g., scalable quantum computing, fault tolerance).
-- **0.7-0.8**: Tackles a major recognized problem with broad implications.
-- **0.5-0.6**: Works on a well-known, important sub-problem.
-- **0.3-0.4**: Addresses a niche or specialized issue.
-- **0.0-0.2**: Marginal problem with limited community interest.
-
-**2. Novelty (Weight: 10%)**: How original is the approach?
-- **0.9-1.0**: Introduces a paradigm shift or fundamentally new methodology.
-- **0.7-0.8**: Highly creative synthesis or major breakthrough.
-- **0.5-0.6**: Clever improvement or novel application.
-- **0.3-0.4**: Standard extension of existing methods.
-- **0.0-0.2**: Routine application.
-- *Note*: For reviews, novelty refers to the quality of synthesis and insight, not experimental novelty.
-
-**3. Clarity (Weight: 30%)**: How well does it explain the field's landscape?
-- **0.9-1.0**: Masterful synthesis that maps the field's structure, history, and logic. A newcomer could understand the big picture.
-- **0.7-0.8**: Exceptionally clear. Explains not just "what" but "why" this problem matters to the field.
-- **0.5-0.6**: Well-written. Core ideas are clear, but lacks broader context.
-- **0.3-0.4**: Adequate but narrow. Assumes significant background knowledge.
-- **0.0-0.2**: Poorly written or overly specialized.
-- *Note*: Reviews should excel here and receive high scores (0.75-1.00) if they provide excellent field context.
-
-**4. Potential (Weight: 30%)**: How well does it reveal future directions and open problems?
-- **0.9-1.0**: Introduces multiple major discoveries or breakthroughs that could redefine the field.
-- **0.7-0.8**: Clearly articulates multiple open challenges and future research directions for the field.
-- **0.5-0.6**: Identifies key open problems or inspires new research directions.
-- **0.3-0.4**: Points to incremental follow-up opportunities.
-- **0.0-0.2**: Limited implications for future work.
-- *Note*: Reviews that successfully map out future challenges should score very high (0.75-1.00).
-
-**OUTPUT FORMAT (JSON):**
-{{
-  "significance_score": <float 0.0-1.0>,
-  "novelty_score": <float 0.0-1.0>,
-  "clarity_score": <float 0.0-1.0>,
-  "potential_score": <float 0.0-1.0>,
-  "justification": "<2-3 sentences. Explain how this paper helps us understand the field's priorities. For reviews, emphasize their value in synthesizing the landscape.>",
-  "identified_problem": "<One precise phrase (5-10 words) describing the core problem or theme.>"
-}}
-
-**REMEMBER**: You're identifying the best "field guides," not the best research. A comprehensive review is often more valuable than a narrow technical breakthrough for our purpose."""),
-            ("user", "Please analyze the following paper and rate how well it reveals the field's priorities and problems:{metadata_context}{temporal_instruction}\n\n---\n{paper_content}\n---")
-        ])
-        
-        analysis_result = self._invoke_json_with_fallback(prompt, {
-            "paper_content": smart_truncate(paper_content, MAX_PAPER_CHARS),
-            "metadata_context": metadata_context,
-            "temporal_instruction": temporal_instruction
-        })
+        analysis_result = self._invoke_json_with_fallback(prompt, {})
         
         if "error" in analysis_result:
             return analysis_result
@@ -151,37 +94,13 @@ class FieldProblemsWorkflow(BaseWorkflow):
         """
         print("    -> Synthesizing hot topics from top-rated papers...")
 
-        prompt = ChatPromptTemplate.from_messages([
-            ("system", """{requirements_block}
-You are a senior research analyst. You have been given a list of top-rated papers from a specific field. Your task is to synthesize this information into a coherent overview of the field's hot topics.
-
-The papers are provided below, each with a title, the core problem it addresses, and a justification for its high rating.
----
-{synthesis_context}
----
-
-Your final output MUST be a JSON object with the following structure:
-{{
-  "summary": "<A brief, coherent narrative (about 200-250 words) explaining what these hot topics are, how they relate to each other, and why they are important for the field. Integrate insights from the paper justifications, preserving any mentioned novel or unique points.>",
-  "hot_topics": [
-    {{
-      "topic_name": "<The name of the first main hot topic, derived from the papers>",
-      "challenge": "<A brief description of the core challenge or question for this topic.>",
-      "related_papers": ["<Title of paper 1>", "<Title of paper 2>"]
-    }}
-  ]
-}}
-
-Instructions:
-1.  Read through all the provided paper details.
-2.  Identify 2-4 overarching themes or "hot topics" that emerge from the collective 'Identified Problem' fields. When teacher requirements name research directions, frame the hot topics around those directions while keeping the paper evidence as the factual basis.
-3.  For each topic, formulate a concise `topic_name` and `challenge`.
-4.  Group the paper titles under the most relevant `hot_topics` they belong to. A paper can be listed under multiple topics if it's relevant.
-5.  For `related_papers`, you MUST use exact paper titles from the provided context only. Do NOT invent, rewrite, or normalize titles.
-6.  Write the final `summary` narrative based on all the information.
-"""),
-            ("user", "The context containing the top-rated papers is provided above. Please generate the JSON output.")
-        ])
+        prompt = ChatPromptTemplate.from_messages(
+            get_messages(
+                "messages.workflows.field.synthesis",
+                requirements_block=self.requirements_block(),
+                synthesis_context=synthesis_context,
+            )
+        )
 
         parser = JsonOutputParser()
 
@@ -189,10 +108,7 @@ Instructions:
         try:
             synthesis_result = self._synthesize_with_gemini_first(
                 prompt,
-                {
-                    "synthesis_context": synthesis_context,
-                    "requirements_block": self.requirements_block(),
-                },
+                {},
                 parser=parser,
             )
         except Exception as e:
@@ -210,26 +126,10 @@ Instructions:
         """
         print("    -> High-score paper count exceeds threshold. Performing LLM-based semantic clustering...")
 
-        system_prompt = """You are a senior research analyst. You have been given a list of papers, each with its title and the core problem it addresses. Your task is to group these papers into 3-5 high-level research themes based on the **semantic similarity** of their core problems.
-
-Your task is **clustering, not summarization**.
-
-The output MUST be a valid JSON object where:
-- Each KEY is a concise, descriptive name for a research theme you identified (e.g., "On-Chip Quantum Light Sources").
-- Each VALUE is a list of paper titles that belong to that theme.
-
-Example Input:
-[
-  {{"title": "Paper A", "identified_problem": "scalable quantum entanglement"}},
-  {{"title": "Paper B", "identified_problem": "generating multi-photon entangled states"}},
-  {{"title": "Paper C", "identified_problem": "topological protection on photonic chips"}}
-]
-
-Example Output:
-{{
-  "Scalable Quantum Entanglement": ["Paper A", "Paper B"],
-  "Topological Photonics": ["Paper C"]
-}}"""
+        system_prompt = get_prompt(
+            "messages.workflows.field.clustering.system",
+            english_output_rules=ENGLISH_OUTPUT_RULES,
+        )
 
         return self._cluster_by_llm(
             papers,
@@ -258,7 +158,7 @@ Example Output:
         if not all_papers:
             print("  -> No papers provided. Skipping workflow.")
             return {
-                "summary": "没有提供任何论文，无法分析领域热点问题。",
+                "summary": "No papers were provided; field hot topics cannot be analyzed.",
                 "hot_topics": [],
                 "analyzed_papers": [],
             }
@@ -354,7 +254,7 @@ Example Output:
         if not rated_papers:
             print("\n  -> No papers were successfully rated. Skipping synthesis.")
             return {
-                "summary": "所有论文均未能成功评分，无法分析领域热点问题。",
+                "summary": "None of the papers could be rated successfully; field hot topics cannot be analyzed.",
                 "hot_topics": [],
                 "analyzed_papers": [],
             }
@@ -394,7 +294,7 @@ Example Output:
         if not top_papers:
             print("    ⚠️ No high-score papers found. Cannot synthesize hot topics.")
             return {
-                "summary": "未能成功评估任何论文，无法生成领域热点问题总结。",
+                "summary": "No papers were successfully evaluated; a field hot topics summary cannot be generated.",
                 "hot_topics": [],
                 "analyzed_papers": []
             }
