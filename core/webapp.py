@@ -1397,9 +1397,8 @@ a:hover{text-decoration:underline}
   display:flex;align-items:center;gap:20px;flex-wrap:wrap}
 .brand{display:flex;align-items:center;gap:10px;color:var(--ink)}
 .brand:hover{text-decoration:none}
-.brand-mark{width:38px;height:38px;border-radius:10px;display:block;object-fit:cover;
-  background:#fbfbf8;border:1px solid #d8d8d2;
-  box-shadow:0 3px 12px rgba(17,18,20,.10)}
+.brand-mark{width:38px;height:38px;border-radius:10px;display:block;object-fit:contain;
+  background:#fbfbf8;border:0;box-shadow:0 3px 12px rgba(17,18,20,.10)}
 .brand-text b{display:block;font-size:15px;line-height:1.2;letter-spacing:.01em}
 .brand-text small{display:block;color:var(--muted);font-size:11.5px;line-height:1.35}
 .main-nav{display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin-left:auto}
@@ -1786,7 +1785,7 @@ body[data-page="gallery"] .topbar{position:fixed;inset:0 0 auto;z-index:120;
 body[data-page="gallery"] .topbar-inner{max-width:none;padding:15px clamp(18px,3vw,36px)}
 body[data-page="gallery"] .brand{color:#f3f8ff}
 body[data-page="gallery"] .brand-text small{color:#8ba5c1}
-body[data-page="gallery"] .brand-mark{background:#fbfbf8;border-color:#e8e8e2;
+body[data-page="gallery"] .brand-mark{background:#fbfbf8;
   box-shadow:0 6px 22px rgba(0,0,0,.28)}
 body[data-page="gallery"] .main-nav a{color:#a8bfd8}
 body[data-page="gallery"] .main-nav a:hover{background:rgba(125,178,234,.13);color:#fff}
@@ -1919,7 +1918,7 @@ body[data-page="gallery"][data-gallery-view="cards"] .topbar{background:rgba(255
 body[data-page="gallery"][data-gallery-view="cards"] .brand{color:var(--ink)}
 body[data-page="gallery"][data-gallery-view="cards"] .brand-text small{color:var(--muted)}
 body[data-page="gallery"][data-gallery-view="cards"] .brand-mark{background:#fbfbf8;
-  border-color:#d8d8d2;box-shadow:0 3px 12px rgba(17,18,20,.10)}
+  box-shadow:0 3px 12px rgba(17,18,20,.10)}
 body[data-page="gallery"][data-gallery-view="cards"] .main-nav a{color:var(--muted)}
 body[data-page="gallery"][data-gallery-view="cards"] .main-nav a.active{background:var(--accent-soft);color:var(--accent)}
 body[data-page="gallery"][data-gallery-view="cards"] .account{color:var(--muted);border-left-color:var(--line)}
@@ -2126,10 +2125,10 @@ _INDEX_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<link rel="icon" href="/favicon.ico" sizes="any">
-<link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<link rel="manifest" href="/site.webmanifest">
+<link rel="icon" href="/favicon.svg?v=20261204b" type="image/svg+xml">
+<link rel="icon" href="/favicon.ico?v=20261204b" sizes="any">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png?v=20261204b">
+<link rel="manifest" href="/site.webmanifest?v=20261204b">
 <meta name="theme-color" content="#0b0b0c">
 <meta name="csrf-token" content="__CSRF__">
 <title>__PAGE_TITLE__ · Check-Mentor</title>
@@ -2139,7 +2138,7 @@ _INDEX_HTML = """<!doctype html>
 <header class="topbar">
   <div class="topbar-inner">
     <a class="brand" href="/">
-      <img class="brand-mark" src="/assets/logo-mark.svg" alt="" width="38" height="38">
+      <img class="brand-mark" src="/assets/logo-mark.svg?v=20261204b" alt="" width="38" height="38">
       <span class="brand-text"><b>Check-Mentor</b><small>学术画像与导师主页</small></span>
     </a>
     <nav class="main-nav" aria-label="主导航">__NAV__</nav>
@@ -4064,7 +4063,7 @@ padding:28px 18px}
 .card{width:100%;max-width:420px;background:var(--card);border:1px solid var(--line);
 border-radius:var(--radius);box-shadow:0 18px 48px rgba(20,32,58,.1);overflow:hidden}
 .login-mark{display:block;width:64px;height:64px;margin:24px 28px 0;border-radius:15px;
-  border:1px solid #deded8;box-shadow:0 8px 24px rgba(17,18,20,.08)}
+  border:0;box-shadow:0 8px 24px rgba(17,18,20,.08)}
 .head{background:#fff;border-bottom:1px solid var(--line);color:var(--ink);padding:18px 28px 22px}
 .head .eyebrow{font-size:11px;letter-spacing:.22em;text-transform:uppercase;color:var(--accent);font-weight:700}
 .head h1{margin:8px 0 4px;font-size:24px;font-family:Georgia,"Noto Serif SC",serif}
@@ -4097,10 +4096,10 @@ _LOGIN_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<link rel="icon" href="/favicon.ico" sizes="any">
-<link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<link rel="manifest" href="/site.webmanifest">
+<link rel="icon" href="/favicon.svg?v=20261204b" type="image/svg+xml">
+<link rel="icon" href="/favicon.ico?v=20261204b" sizes="any">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png?v=20261204b">
+<link rel="manifest" href="/site.webmanifest?v=20261204b">
 <meta name="theme-color" content="#0b0b0c">
 <meta name="referrer" content="same-origin">
 <title>登录 · Check-Mentor</title>
@@ -4108,7 +4107,7 @@ _LOGIN_HTML = """<!doctype html>
 </head>
 <body>
 <main class="card">
-  <img class="login-mark" src="/assets/logo-mark.svg" alt="Check-Mentor">
+  <img class="login-mark" src="/assets/logo-mark.svg?v=20261204b" alt="Check-Mentor">
   <header class="head">
     <div class="eyebrow">CHECK-MENTOR · ACCESS CONTROL</div>
     <h1>登录以继续</h1>
@@ -4786,10 +4785,10 @@ _EDITOR_HTML = r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<link rel="icon" href="/favicon.ico" sizes="any">
-<link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<link rel="manifest" href="/site.webmanifest">
+<link rel="icon" href="/favicon.svg?v=20261204b" type="image/svg+xml">
+<link rel="icon" href="/favicon.ico?v=20261204b" sizes="any">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png?v=20261204b">
+<link rel="manifest" href="/site.webmanifest?v=20261204b">
 <meta name="theme-color" content="#0b0b0c">
 <meta name="csrf-token" content="__CSRF__">
 <title>编辑报告 · __TEACHER_TEXT__</title>
@@ -6221,10 +6220,10 @@ def _report_page(teacher: str, text: str) -> str:
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<link rel="icon" href="/favicon.ico" sizes="any">
-<link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<link rel="manifest" href="/site.webmanifest">
+<link rel="icon" href="/favicon.svg?v=20261204b" type="image/svg+xml">
+<link rel="icon" href="/favicon.ico?v=20261204b" sizes="any">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png?v=20261204b">
+<link rel="manifest" href="/site.webmanifest?v=20261204b">
 <meta name="theme-color" content="#0b0b0c">
 <title>导师学术画像报告（官方版）</title>
 <style>{_REPORT_CSS}</style>
@@ -6414,10 +6413,10 @@ _REVIEW_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<link rel="icon" href="/favicon.ico" sizes="any">
-<link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<link rel="manifest" href="/site.webmanifest">
+<link rel="icon" href="/favicon.svg?v=20261204b" type="image/svg+xml">
+<link rel="icon" href="/favicon.ico?v=20261204b" sizes="any">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png?v=20261204b">
+<link rel="manifest" href="/site.webmanifest?v=20261204b">
 <meta name="theme-color" content="#0b0b0c">
 <meta name="csrf-token" content="__CSRF__">
 <title>__PAGE_TITLE__</title>

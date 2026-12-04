@@ -1149,9 +1149,9 @@ def test_brand_assets_and_favicon_are_available(tmp_path):
     with TestClient(app) as client:
         index = client.get("/")
         assert index.status_code == 200
-        assert 'src="/assets/logo-mark.svg"' in index.text
-        assert 'href="/favicon.svg"' in index.text
-        assert 'href="/site.webmanifest"' in index.text
+        assert '/assets/logo-mark.svg?v=' in index.text
+        assert '/favicon.svg?v=' in index.text
+        assert '/site.webmanifest?v=' in index.text
 
         favicon = client.get("/favicon.ico")
         assert favicon.status_code == 200
@@ -1178,7 +1178,7 @@ def test_public_branding_is_accessible_without_login(tmp_path, monkeypatch):
     with TestClient(app) as client:
         login = client.get("/login")
         assert login.status_code == 200
-        assert 'src="/assets/logo-mark.svg"' in login.text
-        assert 'href="/favicon.ico"' in login.text
+        assert '/assets/logo-mark.svg?v=' in login.text
+        assert '/favicon.ico?v=' in login.text
         assert client.get("/assets/logo-mark.svg").status_code == 200
         assert client.get("/favicon.ico").status_code == 200

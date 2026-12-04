@@ -6,23 +6,10 @@
   </g>
   <g transform="translate(54 38) scale(0.5)">
   <rect x="10" y="10" width="492" height="492" rx="116" fill="#fbfbf8"/>
-  <rect x="18" y="18" width="476" height="476" rx="108" fill="none" stroke="#111214" stroke-width="2" opacity="0.14"/>
-
-  <!-- C-shaped orbit, open to the right -->
-  <path d="M 373 124 A 178 178 0 1 0 373 388" fill="none" stroke="#111214" stroke-width="16" stroke-linecap="round"/>
-
-  <!-- Mentor constellation -->
-  <path d="M 157 350 L 157 194 L 256 294 L 355 194 L 355 350" fill="none" stroke="#111214" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
-  <g fill="#111214">
-    <circle cx="157" cy="350" r="9"/>
-    <circle cx="157" cy="194" r="9"/>
-    <circle cx="355" cy="194" r="9"/>
-    <circle cx="355" cy="350" r="9"/>
-  </g>
-  <path d="M 256 259 L 263 286 L 290 293 L 263 300 L 256 327 L 249 300 L 222 293 L 249 286 Z" fill="#111214"/>
-
-  <!-- A single mentee / discovery marker on the orbit -->
-  <circle cx="359" cy="113" r="13" fill="#fbfbf8" stroke="#111214" stroke-width="7"/>
+  <path d="M256 62 L426 158 L426 354 L256 450 L86 354 L86 158 Z" fill="#111214"/>
+  <path d="M256 150 L265 194 L309 205 L265 216 L256 260 L247 216 L203 205 L247 194 Z" fill="#fbfbf8"/>
+  <path d="M120 310 C 184 290 226 296 256 322 C 286 296 328 290 392 310 L 392 368 C 328 348 286 354 256 380 C 226 354 184 348 120 368 Z" fill="none" stroke="#fbfbf8" stroke-width="13" stroke-linejoin="round"/>
+  <path d="M256 322 L256 380" stroke="#fbfbf8" stroke-width="8" stroke-linecap="round"/>
 </g>
   <text x="350" y="142" font-family="Georgia,'Noto Serif SC','Songti SC',serif" font-size="68" font-weight="700" letter-spacing="0.5" fill="#f7f7f4">Check<tspan fill="#9b9b96">-</tspan>Mentor</text>
   <text x="354" y="202" font-family="'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif" font-size="26" font-weight="500" letter-spacing="3" fill="#bdbdb7">学术开盒 · 导师学术画像</text>
