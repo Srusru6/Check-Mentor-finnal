@@ -5,7 +5,7 @@
     data/<teacher>/
         main/*.md            # 教授代表作
         ref1/*.md            # 领域参考（可选）
-        cited/*.md           # 本科生项目候选（可选）
+        cited/*.md           # 额外参考论文（可选）
         metadata_items.json  # 文件名 -> {authors, publish_date, doi, is_core_journal}
         ingestion_manifest.json
 
@@ -1988,7 +1988,7 @@ class IngestionPipeline:
         if pdf is None:
             # 无开放获取全文时，至少补充公开摘要，保证分析包含原论文内容
             abstract = fetch_paper_abstract(doi=doi, arxiv_id=arxiv_id)
-            if abstract and abstract not in source.inline_text:
+            if abstract and abstract not in (source.inline_text or ""):
                 base = source.inline_text or f"# {hint.get('title') or label}"
                 source.inline_text = (
                     f"{base}\n\n## Abstract (public metadata)\n{abstract}"
@@ -2263,22 +2263,213 @@ class IngestionPipeline:
         )
         return manifest
 
+    def ingest_supplement_sources(
+        self,
+        sources: list[SourcePaper],
+        *,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """把公开记录补充论文入库到 ``main/``，并写入补充标记。
+
+        与 :meth:`run` 不同，这里只追加新文件，不删除既有论文，也不重写
+        完整的 ingestion manifest。返回可直接追加到 ``main_papers`` 的
+        记录；调用方负责按 DOI / 标题去重。
+        """
+        if not sources or limit <= 0:
+            return []
+
+        missing = [source for source in sources if source.path is None]
+        if missing:
+            with ThreadPoolExecutor(max_workers=min(4, len(missing))) as pool:
+                list(pool.map(self._ensure_local_pdf, missing))
+
+        metadata_path = self.data_root / "metadata_items.json"
+        metadata_items: dict[str, Any] = {}
+        if metadata_path.exists():
+            try:
+                loaded = json.loads(metadata_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    metadata_items = loaded
+            except Exception:
+                metadata_items = {}
+
+        manifest_path = self.data_root / "ingestion_manifest.json"
+        manifest: dict[str, Any] = {}
+        if manifest_path.exists():
+            try:
+                loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    manifest = loaded
+            except Exception:
+                manifest = {}
+        records_by_stem: dict[str, dict[str, Any]] = {
+            str(item.get("stem")): item
+            for item in manifest.get("papers") or []
+            if isinstance(item, dict) and item.get("stem")
+        }
+        generated_files = {
+            str(item) for item in manifest.get("generated_files") or [] if item
+        }
+        used_stems = {Path(name).stem for name in metadata_items}
+
+        added: list[dict[str, Any]] = []
+        for source in sources:
+            if len(added) >= limit:
+                break
+            if source.path is None and source.inline_text is None:
+                print(
+                    "  [WARN] 补充论文既无全文也无公开摘要，跳过: "
+                    f"{source.metadata_hint.get('title') or source.label()}"
+                )
+                continue
+            text, converter, digest = self._load_markdown(source)
+            text = self._apply_prefix(source, text)
+            if len(text.strip()) < 50:
+                print(f"  [WARN] 补充论文未能提取有效文本，跳过: {source.label()}")
+                continue
+
+            metadata = enrich_metadata(
+                text,
+                source.path,
+                self.metadata_cache_dir,
+                hint=source.metadata_hint,
+            )
+            title = metadata.title or str(
+                source.metadata_hint.get("title") or ""
+            ).strip()
+            if not title:
+                continue
+            metadata.title = title
+            base = metadata.doi or title or source.label()
+            stem = sanitize_stem(base, fallback=f"paper_{digest[:8]}")
+            if stem in used_stems:
+                stem = f"{stem}_{digest[:8]}"
+            used_stems.add(stem)
+
+            md_file = self.data_root / "main" / f"{stem}.md"
+            md_file.parent.mkdir(parents=True, exist_ok=True)
+            md_file.write_text(text, encoding="utf-8")
+
+            status = (
+                "pdf"
+                if source.path is not None
+                and source.path.suffix.lower() == ".pdf"
+                else "abstract"
+            )
+            note = str(source.metadata_hint.get("supplement_note") or "").strip()
+            supplement_source = str(
+                source.metadata_hint.get("supplement_source") or "public_catalog"
+            ).strip()
+            added_at = datetime.now(timezone.utc).isoformat()
+
+            metadata_item = metadata.to_metadata_items()
+            metadata_item.update(
+                {
+                    "role": source.role if source.role in ROLES else "main",
+                    "supplemented": True,
+                    "supplement_source": supplement_source,
+                    "supplement_status": status,
+                    "supplement_note": note,
+                    "supplement_added_at": added_at,
+                }
+            )
+            if metadata.arxiv_id:
+                metadata_item["arxiv_id"] = metadata.arxiv_id
+            metadata_items[f"{stem}.md"] = metadata_item
+
+            record = {
+                "stem": stem,
+                "role": "main",
+                "title": title,
+                "doi": metadata.doi,
+                "publish_date": metadata.publish_date,
+                "venue": metadata.venue,
+                "authors": metadata.authors,
+                "converter": converter,
+                "content_hash": digest,
+                "source": str(source.path) if source.path else "public abstract",
+                "md_path": str(md_file),
+                "supplemented": True,
+                "supplement_source": supplement_source,
+                "supplement_status": status,
+                "supplement_note": note,
+                "supplement_added_at": added_at,
+            }
+            records_by_stem[stem] = record
+            generated_files.add(str(md_file))
+            added.append(
+                {
+                    **record,
+                    "metadata": metadata_item,
+                }
+            )
+
+        if not added:
+            return []
+
+        metadata_path.write_text(
+            json.dumps(metadata_items, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        papers = list(records_by_stem.values())
+        counts = {role: 0 for role in ROLES}
+        for record in papers:
+            role = str(record.get("role") or "main")
+            counts[role] = counts.get(role, 0) + 1
+        manifest.update(
+            {
+                "teacher": self.teacher,
+                "generated_at": datetime.now(timezone.utc).isoformat(),
+                "data_root": str(self.data_root),
+                "counts": counts,
+                "papers": papers,
+                "generated_files": sorted(generated_files),
+                "supplemented_count": sum(
+                    1 for record in papers if record.get("supplemented")
+                ),
+            }
+        )
+        manifest_path.write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        return added
+
     def _write_outputs(self, papers: list[IngestedPaper]) -> dict[str, Any]:
         self.data_root.mkdir(parents=True, exist_ok=True)
         manifest_path = self.data_root / "ingestion_manifest.json"
 
-        # 清理上一次本流水线生成、但本次不再出现的文件（不触碰人工文件）
+        # 清理上一次本流水线生成、但本次不再出现的文件（不触碰人工文件）。
+        # 自动补充论文属于增量数据，必须跨重新入库保留。
         previous_files: list[Path] = []
+        supplement_records: list[dict[str, Any]] = []
+        supplement_files: set[str] = set()
         if manifest_path.exists():
             try:
                 previous = json.loads(manifest_path.read_text(encoding="utf-8"))
-                previous_files = [Path(p) for p in previous.get("generated_files", [])]
+                supplement_records = [
+                    item
+                    for item in previous.get("papers") or []
+                    if isinstance(item, dict) and item.get("supplemented")
+                ]
+                supplement_files = {
+                    str(item.get("md_path"))
+                    for item in supplement_records
+                    if item.get("md_path")
+                }
+                previous_files = [
+                    Path(p)
+                    for p in previous.get("generated_files", [])
+                    if str(p) not in supplement_files
+                ]
             except Exception:
                 previous_files = []
+                supplement_records = []
+                supplement_files = set()
         current_files = {
             self.data_root / paper.role / f"{paper.stem}.md" for paper in papers
         }
-        previous_set = set(previous_files)
+        previous_set = set(previous_files) | {Path(p) for p in supplement_files}
         for old in previous_files:
             if old not in current_files and old.exists():
                 try:
@@ -2288,8 +2479,12 @@ class IngestionPipeline:
 
         counts = {role: 0 for role in ROLES}
         metadata_items: dict[str, Any] = {}
-        generated_files: list[str] = []
-        paper_records: list[dict[str, Any]] = []
+        generated_files: list[str] = sorted(supplement_files)
+        records_by_stem: dict[str, dict[str, Any]] = {
+            str(item.get("stem")): item
+            for item in supplement_records
+            if item.get("stem")
+        }
 
         # 读取已有的 metadata_items.json，保留非本次生成的人工条目
         existing_meta_path = self.data_root / "metadata_items.json"
@@ -2312,22 +2507,24 @@ class IngestionPipeline:
             else:
                 md_file.write_text(paper.md_text, encoding="utf-8")
                 generated_files.append(str(md_file))
-            counts[paper.role] += 1
             metadata_items[f"{paper.stem}.md"] = paper.metadata.to_metadata_items()
-            paper_records.append(
-                {
-                    "stem": paper.stem,
-                    "role": paper.role,
-                    "title": paper.metadata.title,
-                    "doi": paper.metadata.doi,
-                    "publish_date": paper.metadata.publish_date,
-                    "authors": paper.metadata.authors,
-                    "converter": paper.converter,
-                    "content_hash": paper.content_hash,
-                    "source": paper.source,
-                    "md_path": str(md_file),
-                }
-            )
+            records_by_stem[paper.stem] = {
+                "stem": paper.stem,
+                "role": paper.role,
+                "title": paper.metadata.title,
+                "doi": paper.metadata.doi,
+                "publish_date": paper.metadata.publish_date,
+                "authors": paper.metadata.authors,
+                "converter": paper.converter,
+                "content_hash": paper.content_hash,
+                "source": paper.source,
+                "md_path": str(md_file),
+            }
+
+        paper_records = list(records_by_stem.values())
+        for record in paper_records:
+            role = str(record.get("role") or "main")
+            counts[role] = counts.get(role, 0) + 1
 
         existing_meta_path.write_text(
             json.dumps(metadata_items, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -2345,7 +2542,10 @@ class IngestionPipeline:
             "data_root": str(self.data_root),
             "counts": counts,
             "papers": paper_records,
-            "generated_files": generated_files,
+            "generated_files": sorted(set(generated_files)),
+            "supplemented_count": sum(
+                1 for record in paper_records if record.get("supplemented")
+            ),
         }
         manifest_path.write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"

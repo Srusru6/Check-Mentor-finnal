@@ -189,6 +189,10 @@ def run_pdf_report(
     }
     if isinstance(run_result, dict) and run_result.get("web_research"):
         summary["web_research"] = run_result["web_research"]
+    if isinstance(run_result, dict) and run_result.get("publication_catalog"):
+        summary["publication_catalog"] = run_result["publication_catalog"]
+    if isinstance(run_result, dict) and run_result.get("bohrium"):
+        summary["bohrium"] = run_result["bohrium"]
     run_log = root / "output" / f"{teacher}_report_run.json"
     run_log.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     summary["run_log"] = str(run_log)
@@ -297,6 +301,10 @@ def regenerate_report(
     }
     if isinstance(run_result, dict) and run_result.get("web_research"):
         summary["web_research"] = run_result["web_research"]
+    if isinstance(run_result, dict) and run_result.get("publication_catalog"):
+        summary["publication_catalog"] = run_result["publication_catalog"]
+    if isinstance(run_result, dict) and run_result.get("bohrium"):
+        summary["bohrium"] = run_result["bohrium"]
     run_log = root / "output" / f"{teacher}_regenerate_run.json"
     run_log.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     summary["run_log"] = str(run_log)

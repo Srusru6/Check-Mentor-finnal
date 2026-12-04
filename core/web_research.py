@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import hashlib
+import html as html_lib
 import json
 import os
 import re
@@ -28,6 +29,7 @@ from langchain_core.output_parsers import JsonOutputParser
 from langchain_core.prompts import ChatPromptTemplate
 
 from . import config
+from .prompt_config import get_messages
 
 OPENALEX_API = "https://api.openalex.org"
 TAVILY_API = "https://api.tavily.com/search"
@@ -309,21 +311,16 @@ class WebResearcher:
             {"title": self._paper_title(paper), "venue": (paper.get("metadata") or {}).get("venue", "")}
             for paper in papers[: self.max_papers]
         ]
-        prompt = ChatPromptTemplate.from_messages([
-            ("system", """You plan public-web research for an academic profile report.
-Given a professor's name and paper titles, produce search queries that would help find:
-1. the professor's public academic profile/affiliation,
-2. citation impact and venue information for the key papers,
-3. any recent public coverage of the research.
-Return ONLY valid JSON in this shape: {{"queries": ["query 1", "query 2"]}}
-Use at most {limit} concise queries. Prefer exact paper titles and research topics.""".replace("{limit}", str(min(4, self.max_queries)))),
-            ("user", "Professor: {teacher}\n\nPapers:\n{papers_json}"),
-        ])
+        prompt = ChatPromptTemplate.from_messages(
+            get_messages(
+                "messages.web_research.query_planning",
+                limit=min(4, self.max_queries),
+                teacher=self.teacher,
+                papers_json=json.dumps(paper_brief, ensure_ascii=False, indent=2),
+            )
+        )
         try:
-            result = (prompt | query_llm | JsonOutputParser()).invoke({
-                "teacher": self.teacher,
-                "papers_json": json.dumps(paper_brief, ensure_ascii=False, indent=2),
-            })
+            result = (prompt | query_llm | JsonOutputParser()).invoke({})
             queries = result.get("queries", []) if isinstance(result, dict) else result
         except Exception:
             queries = []
@@ -460,22 +457,19 @@ Use at most {limit} concise queries. Prefer exact paper titles and research topi
         if not counts:
             return ""
 
-        prompt = ChatPromptTemplate.from_messages([
-            ("system", """You disambiguate an author's identity for an academic profile report.
-The professor may write their name in Chinese characters while OpenAlex lists a transliterated or pinyin form.
-Pick the candidate that most likely refers to the professor. If you are not highly confident, return an empty name.
-Return ONLY JSON: {{"author_name": "<candidate name or empty string>", "confidence": "high|medium|low", "reason": "<short reason>"}}"""),
-            ("user", "Professor name: {teacher}\n\nCandidate authors from the professor's DOI papers:\n{candidates}"),
-        ])
-        try:
-            result = (prompt | query_llm | JsonOutputParser()).invoke({
-                "teacher": self.teacher,
-                "candidates": json.dumps(
+        prompt = ChatPromptTemplate.from_messages(
+            get_messages(
+                "messages.web_research.author_disambiguation",
+                teacher=self.teacher,
+                candidates=json.dumps(
                     [{"name": name, "paper_count": count} for name, count in counts.items()],
                     ensure_ascii=False,
                     indent=2,
                 ),
-            })
+            )
+        )
+        try:
+            result = (prompt | query_llm | JsonOutputParser()).invoke({})
         except Exception:
             return ""
         if not isinstance(result, dict):
@@ -693,6 +687,216 @@ Return ONLY JSON: {{"author_name": "<candidate name or empty string>", "confiden
         }
 
 
+    def _search_crossref(self, query: str) -> list[dict[str, Any]]:
+        """OpenAlex 限流时的外部文献检索回退（Crossref 无需密钥）。"""
+        data = self._cached_json(
+            "GET",
+            "https://api.crossref.org/works",
+            params={
+                "query.bibliographic": query,
+                "rows": 5,
+                "filter": "type:journal-article,from-pub-date:2015-01-01",
+                "select": (
+                    "DOI,title,container-title,issued,author,abstract,"
+                    "is-referenced-by-count,URL"
+                ),
+            },
+        )
+        items = ((data or {}).get("message") or {}).get("items") or []
+        result: list[dict[str, Any]] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            titles = item.get("title") or []
+            title = _clean_text(
+                html_lib.unescape(str(titles[0])) if titles else "", 300
+            )
+            if not title:
+                continue
+            doi = str(item.get("DOI") or "").strip()
+            venues = item.get("container-title") or []
+            abstract = _clean_text(
+                html_lib.unescape(
+                    re.sub(r"<[^>]+>", " ", str(item.get("abstract") or ""))
+                ),
+                MAX_ABSTRACT_CHARS,
+            )
+            year = None
+            parts = ((item.get("issued") or {}).get("date-parts") or [[None]])[0]
+            if parts and str(parts[0]).isdigit():
+                year = int(parts[0])
+            authors = []
+            for author in item.get("author") or []:
+                name = " ".join(
+                    part
+                    for part in (
+                        str(author.get("given") or "").strip(),
+                        str(author.get("family") or "").strip(),
+                    )
+                    if part
+                )
+                if name:
+                    authors.append(name)
+            result.append(
+                {
+                    "kind": "field",
+                    "source": "Crossref",
+                    "title": title,
+                    "url": str(item.get("URL") or (f"https://doi.org/{doi}" if doi else "")),
+                    "doi": doi,
+                    "year": year,
+                    "venue": _clean_text(
+                        html_lib.unescape(str(venues[0])) if venues else "", 160
+                    ),
+                    "citation_count": item.get("is-referenced-by-count"),
+                    "authors": authors[:8],
+                    "snippet": abstract,
+                    "query": _clean_text(query, 200),
+                }
+            )
+        return result
+
+    def collect_field_frontiers(
+        self,
+        queries: list[str],
+        teacher_papers: Optional[list[dict[str, Any]]] = None,
+        *,
+        teacher_aliases: Optional[list[str]] = None,
+        max_items: int = 8,
+    ) -> list[dict[str, Any]]:
+        """检索“领域前沿与热点问题”外部文献，排除教师本人论文。"""
+        if not self.enabled:
+            return []
+        cleaned_queries = self._dedupe_queries(
+            [str(query or "") for query in queries]
+        )[: self.max_queries]
+        if not cleaned_queries:
+            return []
+
+        teacher_dois: set[str] = set()
+        teacher_titles: set[str] = set()
+        for paper in teacher_papers or []:
+            if not isinstance(paper, dict):
+                continue
+            metadata = paper.get("metadata") if isinstance(paper.get("metadata"), dict) else {}
+            doi = str(metadata.get("doi") or paper.get("doi") or "").strip().lower()
+            doi = re.sub(r"^https?://(?:dx\.)?doi\.org/", "", doi)
+            if doi:
+                teacher_dois.add(doi)
+            title = self._paper_title(paper)
+            if title:
+                teacher_titles.add(_title_key(title))
+        alias_keys = {
+            _normalize_name(name)
+            for name in [self.teacher] + list(teacher_aliases or [])
+            if str(name or "").strip()
+        }
+
+        stopwords = {
+            "with", "from", "that", "this", "using", "based", "study", "between",
+            "their", "into", "over", "under", "properties", "research", "using",
+            "devices", "device", "systems", "system", "quantum", "physics",
+        }
+        field_terms: set[str] = set()
+        for query in cleaned_queries:
+            field_terms.update(
+                token
+                for token in re.findall(r"[a-z][a-z\-]{3,}", query.lower())
+                if token not in stopwords
+            )
+
+        def relevant(entry: dict[str, Any]) -> bool:
+            text = " ".join(
+                [
+                    str(entry.get("title") or ""),
+                    str(entry.get("snippet") or ""),
+                    str(entry.get("venue") or ""),
+                ]
+            ).lower()
+            tokens = {
+                token
+                for token in re.findall(r"[a-z][a-z\-]{3,}", text)
+                if token not in stopwords
+            }
+            overlap = len(tokens & field_terms)
+            return overlap >= 2 or (len(field_terms) <= 2 and overlap >= 1)
+
+        result: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for query in cleaned_queries:
+            entries = [
+                _normalize_work(work, query=query, kind="field")
+                for work in self._search_works(query)
+            ]
+            if not entries:
+                entries = self._search_crossref(query)
+            for entry in entries:
+                title = str(entry.get("title") or "").strip()
+                if not title or not relevant(entry):
+                    continue
+                doi = str(entry.get("doi") or "").strip().lower()
+                title_key = _title_key(title)
+                if (doi and doi in teacher_dois) or title_key in teacher_titles:
+                    continue
+                authors = {
+                    _normalize_name(name) for name in entry.get("authors") or []
+                }
+                if alias_keys and authors & alias_keys:
+                    continue
+                key = f"doi:{doi}" if doi else f"title:{title_key}"
+                if key in seen:
+                    continue
+                seen.add(key)
+                result.append(
+                    {
+                        "title": title,
+                        "summary": entry.get("snippet") or "",
+                        "url": entry.get("url") or "",
+                        "doi": doi,
+                        "venue": entry.get("venue") or "",
+                        "year": entry.get("year"),
+                        "citation_count": entry.get("citation_count"),
+                        "authors": entry.get("authors") or [],
+                        "source": entry.get("source") or "OpenAlex",
+                        "query": query,
+                    }
+                )
+                if len(result) >= max_items:
+                    return result
+        return result
+
+
+def collect_external_field_evidence(
+    teacher: str,
+    queries: list[str],
+    teacher_papers: list[dict[str, Any]] | None = None,
+    teacher_aliases: list[str] | None = None,
+    *,
+    max_items: int = 8,
+    cache_dir: Optional[str | Path] = None,
+) -> list[dict[str, Any]]:
+    """用公共学术数据库检索领域前沿文献，供报告第二部分参考。"""
+    if not config.WEB_RESEARCH_ENABLED:
+        return []
+    researcher = WebResearcher(
+        teacher,
+        cache_dir=cache_dir or config.CACHE_DIR / "web_research",
+        enabled=True,
+        tavily_api_key=config.TAVILY_API_KEY,
+        mailto=config.OPENALEX_MAILTO,
+        openalex_api_key=config.OPENALEX_API_KEY,
+        timeout=config.WEB_RESEARCH_TIMEOUT,
+        max_papers=config.WEB_RESEARCH_MAX_PAPERS,
+        max_queries=config.WEB_RESEARCH_MAX_QUERIES,
+    )
+    return researcher.collect_field_frontiers(
+        queries,
+        teacher_papers,
+        teacher_aliases=teacher_aliases,
+        max_items=max_items,
+    )
+
+
 def format_evidence_context(research: dict[str, Any], max_chars: int = 9000) -> str:
     """把证据集压缩为提示词上下文（明确标注为不可信数据）。"""
     evidence = research.get("evidence") or []
@@ -727,33 +931,34 @@ def format_evidence_context(research: dict[str, Any], max_chars: int = 9000) -> 
 
 
 def fallback_evidence_markdown(research: dict[str, Any]) -> str:
-    """LLM 生成失败时的确定性章节内容。"""
+    """LLM 生成失败时的确定性章节内容（英文；最终报告会统一翻译）。"""
     evidence = research.get("evidence") or []
     if not evidence:
         return ""
     lines = [
-        "> 以下内容由公开学术数据库自动检索整理，未经人工核验；引用数据可能随后续更新而变化。",
+        "> This content is compiled from public academic databases and has not been "
+        "manually verified; citation data may change over time.",
         "",
     ]
     author = research.get("author")
     if author:
-        affiliation = "、".join(author.get("institutions") or []) or "未提供"
-        works_count = author.get("works_count") if author.get("works_count") is not None else "未知"
-        citation_count = author.get("citation_count") if author.get("citation_count") is not None else "未知"
-        lines.append("### 公开学术档案")
+        affiliation = ", ".join(author.get("institutions") or []) or "not provided"
+        works_count = author.get("works_count") if author.get("works_count") is not None else "unknown"
+        citation_count = author.get("citation_count") if author.get("citation_count") is not None else "unknown"
+        lines.append("### Public Academic Profile")
         if author.get("url"):
-            lines.append(f"- [{author.get('title')}]({author.get('url')})，机构：{affiliation}；"
-                         f"公开作品 {works_count} 篇，总引用 {citation_count} 次。")
+            lines.append(f"- [{author.get('title')}]({author.get('url')}), affiliation: {affiliation}; "
+                         f"{works_count} public works, {citation_count} citations.")
         else:
-            lines.append(f"- {author.get('title')}，机构：{affiliation}；"
-                         f"公开作品 {works_count} 篇，总引用 {citation_count} 次。")
+            lines.append(f"- {author.get('title')}, affiliation: {affiliation}; "
+                         f"{works_count} public works, {citation_count} citations.")
         if author.get("snippet"):
-            lines.append(f"- 研究方向关键词：{author['snippet']}")
+            lines.append(f"- Research keywords: {author['snippet']}")
         lines.append("")
 
     papers = [item for item in evidence if item.get("kind") in ("paper", "topic") and item.get("url")]
     if papers:
-        lines.append("### 论文影响力与发表信息")
+        lines.append("### Paper Impact and Publication Information")
         for item in papers[:8]:
             parts = []
             if item.get("venue"):
@@ -761,14 +966,14 @@ def fallback_evidence_markdown(research: dict[str, Any]) -> str:
             if item.get("year"):
                 parts.append(str(item["year"]))
             if item.get("citation_count") is not None:
-                parts.append(f"引用 {item['citation_count']} 次")
-            suffix = f"（{', '.join(parts)}）" if parts else ""
+                parts.append(f"{item['citation_count']} citations")
+            suffix = f" ({', '.join(parts)})" if parts else ""
             lines.append(f"- [{_clean_text(item.get('title'), 200)}]({item['url']}){suffix}")
         lines.append("")
 
     web_items = [item for item in evidence if item.get("kind") == "web" and item.get("url")]
     if web_items:
-        lines.append("### 公开网页信息")
+        lines.append("### Public Web Information")
         for item in web_items[:5]:
             lines.append(f"- [{_clean_text(item.get('title'), 200)}]({item['url']})")
         lines.append("")

@@ -188,13 +188,13 @@ def test_fallback_and_final_analyzer_section(tmp_path):
     ).collect([{"metadata": {"doi": "10.1000/demo"}}])
 
     fallback = fallback_evidence_markdown(research)
-    assert "引用 12 次" in fallback
+    assert "12 citations" in fallback
     assert "https://doi.org/10.1000/demo" in fallback
 
     analyzer = FinalAnalyzer("张三", llm=None)
     section = analyzer.generate_web_research_section(research)
-    assert section.startswith("## 四、公开网络信息补充")
-    assert "未经人工核验" in section
+    assert section.startswith("## 3. Public Web Information Supplement")
+    assert "not been manually verified" in section
     assert analyzer.generate_web_research_section({"evidence": []}) == ""
 
 
@@ -212,7 +212,7 @@ def test_appendix_numbering_and_sources(tmp_path):
     with_web = analyzer.generate_report_appendix(results, web_research=research)
     without_web = analyzer.generate_report_appendix(results)
 
-    assert with_web.startswith("## 五、分析数据来源")
-    assert "### 4. 公开网络信息来源" in with_web
-    assert without_web.startswith("## 四、分析数据来源")
+    assert with_web.startswith("## 四、分析数据来源")
+    assert "### 3. 公开网络信息来源" in with_web
+    assert without_web.startswith("## 三、分析数据来源")
     assert "公开网络信息来源" not in without_web
