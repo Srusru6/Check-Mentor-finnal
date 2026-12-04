@@ -101,11 +101,13 @@ def test_build_dashboard_renders_all_sections(tmp_path):
     assert "李老师" in text
     assert "拓扑物态" in text
     assert "拓扑相变与输运" in text
-    assert "复现论文中的数值模拟" in text
     assert "2023" in text and "2025" in text
     assert "10.1234/p1" in text
     assert quote(f"{teacher}_final_report.md") in text
     assert "查看完整报告" in text
+    # 本研项目推荐已彻底移除，即使磁盘上仍有旧日志也不展示
+    assert "本科生项目建议" not in text
+    assert "复现论文中的数值模拟" not in text
 
     # 自包含：不加载外部脚本 / CDN
     assert "<script" not in text
@@ -114,7 +116,6 @@ def test_build_dashboard_renders_all_sections(tmp_path):
 
     # 用户/论文内容必须转义
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in text
-    assert "&lt;b&gt;并分析结果&lt;/b&gt;" in text
 
 
 def test_build_dashboard_handles_missing_analysis(tmp_path):
@@ -125,6 +126,47 @@ def test_build_dashboard_handles_missing_analysis(tmp_path):
     assert "尚未生成研究方向" in text
     assert "暂无论文数据" in text
     assert "本页面为静态文件" in text
+
+
+def test_dashboard_uses_translated_narrative_fields(tmp_path):
+    teacher = "李老师"
+    _seed_workspace(tmp_path, teacher)
+    _write_json(
+        tmp_path / "data" / teacher / "dashboard_i18n.json",
+        {
+            "language": "Chinese",
+            "content": {
+                "research_directions": ["拓扑物态：翻译后的方向。"],
+                "contribution_summary": "翻译后的贡献总结。",
+                "field_summary": "翻译后的领域总结。",
+                "hot_topics": [
+                    {"topic_name": "翻译后的热点", "challenge": "翻译后的挑战"}
+                ],
+                "project_summary": "翻译后的项目总结。",
+                "project_ideas": [
+                    {"title": "Paper Two", "idea": "翻译后的项目说明。"}
+                ],
+                "rated_undergrad": [
+                    {"title": "Paper Two", "justification": "翻译后的理由。"}
+                ],
+            },
+        },
+    )
+
+    path = build_dashboard(teacher, workspace_root=tmp_path)
+    text = path.read_text(encoding="utf-8")
+
+    assert "翻译后的方向" in text
+    assert "翻译后的贡献总结" in text
+    assert "翻译后的领域总结" in text
+    assert "翻译后的热点" in text
+    assert "翻译后的挑战" in text
+    # 旧翻译文件中的项目字段不会再被渲染
+    assert "翻译后的项目总结" not in text
+    assert "翻译后的项目说明" not in text
+    # 论文标题保持原文，不应被翻译文件覆盖
+    assert "Paper Two" in text
+    assert "拓扑物态：研究拓扑绝缘体与量子输运。" not in text
 
 
 def test_build_dashboard_custom_output_path(tmp_path):

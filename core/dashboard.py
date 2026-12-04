@@ -2,11 +2,17 @@
 
 数据来源（均在本地产出，不发起网络请求）：
 
-- ``data/<teacher>/metadata_items.json``：论文、年份、期刊、DOI、核心标记
+- ``data/<teacher>/metadata_items.json``：教师提交的论文、年份、期刊、DOI、核心标记
+- ``data/<teacher>/publication_catalog.json``：公开学术记录（OpenAlex / Crossref /
+  Semantic Scholar / ORCID / Bohrium），用于“全部论文”统计；教师提交清单中的论文标记为
+  “重要代表作”
+- ``data/<teacher>/bohrium_profile.json``：Bohrium 公开学者档案（单位、引用、
+  h-index、研究方向、教育/工作经历）
 - ``data/<teacher>/teacher_requirements.md``：课题组定位与招生期望
 - ``log/<teacher>_contribution_output.json``：研究方向与逐篇贡献
 - ``log/<teacher>_field_problems_output.json``：热点问题与论文四维评分
-- ``log/<teacher>_undergrad_projects_output.json``：本科生项目建议
+- ``data/<teacher>/dashboard_i18n.json``：报告流程生成的叙述字段翻译（可选；
+  存在时覆盖日志中的英文内容，使 Dashboard 与报告语言一致）
 - ``output/<teacher>_final_report.md``：完整报告链接
 
 输出为单个 ``output/<teacher>_dashboard.html``，样式与图形全部内联，
@@ -25,7 +31,13 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from .report_writer import strip_meta_discourse
+
 _ACCENTS = ("#3056d3", "#0e9f8a", "#e08b2d", "#7c5cd6", "#d4547a")
+
+# 报告流程末尾写入的 Dashboard 翻译文件；Dashboard 构建时优先使用其中
+# 的中文叙述字段，静态标签本身已经是中文。
+DASHBOARD_I18N_FILENAME = "dashboard_i18n.json"
 
 _CSS = """
 :root {
@@ -104,11 +116,19 @@ section { margin-top: 30px; }
 .year-count { font-size: 12px; color: var(--muted); margin-bottom: 5px; font-weight: 700; }
 .year-bar {
   width: 100%; max-width: 46px; border-radius: 8px 8px 4px 4px;
-  background: linear-gradient(180deg, #5b7cf0 0%, #3056d3 100%);
+  display: flex; flex-direction: column; gap: 2px; overflow: hidden;
   min-height: 3px; transition: filter .15s ease;
 }
-.year-col:hover .year-bar { filter: brightness(1.12); }
+.year-seg { width: 100%; min-height: 2px; border-radius: 4px; }
+.year-seg.rep { background: linear-gradient(180deg, #5b7cf0 0%, #3056d3 100%); }
+.year-seg.ext { background: linear-gradient(180deg, #3cc7b0 0%, #0e9f8a 100%); }
+.year-col:hover .year-bar { filter: brightness(1.08); }
 .year-label { font-size: 12px; color: var(--muted); margin-top: 8px; white-space: nowrap; }
+.year-legend { display: flex; flex-wrap: wrap; gap: 8px 18px; margin-top: 12px; color: var(--muted); font-size: 12.5px; }
+.year-legend span { display: inline-flex; align-items: center; gap: 7px; }
+.year-legend i { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+.year-legend i.rep { background: #3056d3; }
+.year-legend i.ext { background: #0e9f8a; }
 .venue-row { display: grid; grid-template-columns: minmax(90px, 34%) 1fr 34px; align-items: center; gap: 10px; margin: 11px 0; font-size: 13px; }
 .venue-name { color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .venue-track { display: block; height: 9px; border-radius: 99px; background: #eef1f8; overflow: hidden; }
@@ -117,7 +137,7 @@ section { margin-top: 30px; }
 .donut-wrap { display: flex; align-items: center; gap: 22px; }
 .donut {
   --pct: 0; width: 132px; height: 132px; border-radius: 50%; flex: 0 0 auto;
-  background: conic-gradient(var(--accent) calc(var(--pct) * 1%), #e9eef8 0);
+  background: conic-gradient(var(--accent) calc(var(--pct) * 1%), #d9f2ec 0);
   display: grid; place-items: center; position: relative;
 }
 .donut::after { content: ""; position: absolute; inset: 14px; background: #fff; border-radius: 50%; }
@@ -127,18 +147,19 @@ section { margin-top: 30px; }
 .legend { font-size: 13px; color: var(--muted); }
 .legend span { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 7px; }
 .legend p { margin: 6px 0; }
-.direction, .topic, .project {
+.direction, .topic {
   border: 1px solid var(--line); border-radius: 14px; padding: 16px 18px; background: #fbfcff;
 }
-.direction + .direction, .topic + .topic, .project + .project { margin-top: 12px; }
-.direction h4, .topic h4, .project h4 { margin: 0 0 6px; font-size: 15px; }
-.direction p, .topic p, .project p { margin: 0; color: #33405c; font-size: 14px; }
+.direction + .direction, .topic + .topic { margin-top: 12px; }
+.direction h4, .topic h4 { margin: 0 0 6px; font-size: 15px; }
+.direction p, .topic p { margin: 0; color: #33405c; font-size: 14px; }
 .tag {
   display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 11px;
   font-weight: 700; letter-spacing: .03em; background: #eef2ff; color: #3353c7;
 }
 .tag.green { background: #e6f7f3; color: #0b7f6f; }
 .tag.warm { background: #fdf1e2; color: #a46210; }
+.tag.blue { background: #eef2ff; color: #3353c7; }
 .related { margin-top: 9px; font-size: 12.5px; color: var(--muted); }
 .related a { color: #3353c7; }
 .papers { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; }
@@ -178,6 +199,67 @@ footer { max-width: 1240px; margin: 0 auto; padding: 0 34px 46px; color: var(--m
   .btn { display: none; }
   .card, .kpi { box-shadow: none; break-inside: avoid; }
 }
+
+/* Editorial dark dashboard — original implementation. */
+:root {
+  --ink: #f3efe6; --muted: #98938a; --line: rgba(243,239,230,.15);
+  --bg: #050505; --card: #0b0b0c; --accent: #f3efe6; --accent-2: #9fc4b5;
+  --warm: #c9a46b; --radius: 22px; --shadow: 0 30px 70px rgba(0,0,0,.34);
+  --serif: "Iowan Old Style","Palatino Linotype","Noto Serif SC","Songti SC","STSong",serif;
+  --sans: "Inter","Helvetica Neue","PingFang SC","Microsoft YaHei","Noto Sans SC",sans-serif;
+}
+body { background: var(--bg); color: var(--ink); font-family: var(--sans); font-size: 14px; }
+body::before { content:""; position:fixed; inset:0; pointer-events:none; z-index:-1;
+  background: radial-gradient(820px 520px at 10% 0%, rgba(255,255,255,.055), transparent 68%),
+  radial-gradient(620px 440px at 92% 18%, rgba(201,164,107,.05), transparent 66%); }
+a { color: var(--ink); }
+.hero { background: none; color: var(--ink); border-bottom: 1px solid var(--line);
+  padding: 86px clamp(20px,6vw,76px) 46px; position: relative; overflow: hidden; }
+.hero::before { content:""; position:absolute; right:-14vw; top:-18vw; width:52vw; height:52vw;
+  border-radius:50%; background: radial-gradient(circle, rgba(255,255,255,.08), transparent 66%);
+  filter: blur(12px); pointer-events:none; }
+.eyebrow { color: var(--muted); font-size: 10px; letter-spacing: .26em; font-weight: 500; }
+.hero h1 { font-family: var(--serif); font-weight: 400; font-size: clamp(42px,6.4vw,84px);
+  letter-spacing: -.04em; line-height: .98; }
+.hero h1 span { color: var(--muted); font-family: var(--sans); font-size: 12px;
+  letter-spacing: .18em; text-transform: uppercase; }
+.hero-meta { color: var(--muted); font-size: 11px; letter-spacing: .05em; }
+.hero-meta b { color: var(--ink); font-weight: 500; }
+.btn { background: rgba(243,239,230,.08); color: var(--ink); border: 1px solid var(--line);
+  border-radius: 999px; font-weight: 600; letter-spacing: .04em; }
+.btn:hover { background: rgba(243,239,230,.16); border-color: rgba(243,239,230,.34); }
+.btn.ghost { background: transparent; color: var(--ink); border: 1px solid var(--line); }
+.btn.ghost:hover { background: rgba(255,255,255,.06); border-color: rgba(243,239,230,.34); }
+main { max-width: 1280px; }
+section { margin-top: 58px; }
+.section-head { border-bottom: 1px solid var(--line); padding-bottom: 14px; }
+.section-head h2 { font-family: var(--serif); font-weight: 400; font-size: clamp(28px,3.6vw,46px);
+  letter-spacing: -.03em; line-height: 1; }
+.section-head .hint { color: var(--muted); font-size: 9.5px; letter-spacing: .16em; text-transform: uppercase; }
+.kpi, .card, .summary-note, .direction, .topic, .paper-card { background: rgba(255,255,255,.025) !important;
+  border-color: var(--line) !important; box-shadow: 0 24px 60px rgba(0,0,0,.28) !important; }
+.kpi .value { font-family: var(--serif); font-weight: 400; }
+.kpi .label, .card .sub, .direction p, .topic p, .paper-card .score, .empty, footer { color: var(--muted); }
+.card h3, .direction h4, .topic h4, .paper-card h4 { font-family: var(--serif); font-weight: 400; color: var(--ink); }
+.summary-note { color: #d7d3ca !important; }
+.year-track, .mini-track, .venue-track { background: rgba(255,255,255,.07); }
+.year-seg.rep { background: linear-gradient(180deg,#f3efe6,#a9a49a); }
+.year-seg.ext { background: linear-gradient(180deg,#c9a46b,#7d6542); }
+.venue-fill, .mini-fill { background: linear-gradient(90deg,#c9a46b,#f3efe6); }
+.year-label, .year-count, .year-legend, .venue-name, .venue-count, .mini-bar, .legend, .related { color: var(--muted); }
+.donut { background: conic-gradient(var(--warm) calc(var(--pct) * 1%), rgba(255,255,255,.07) 0); }
+.donut::after { background: #0b0b0c; }
+.tag { background: transparent; border: 1px solid var(--line); color: var(--muted); font-weight: 500; }
+.tag.green { color: #b9d6cb; border-color: rgba(159,196,181,.28); }
+.tag.warm { color: #d8b77e; border-color: rgba(201,164,107,.28); }
+.tag.blue { color: var(--ink); border-color: var(--line); }
+.req { background: rgba(255,255,255,.03); border-left: 2px solid var(--warm); color: #d7d3ca; }
+th { color: var(--muted); font-size: 9.5px; letter-spacing: .16em; }
+td { border-bottom-color: rgba(243,239,230,.08); color: #d7d3ca; }
+tbody tr:hover { background: rgba(255,255,255,.03); }
+footer { border-top: 1px solid var(--line); margin-top: 64px; padding-top: 22px; font-size: 10px; letter-spacing: .06em; }
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+
 """
 
 
@@ -226,6 +308,13 @@ def _as_float(value: Any, default: float = 0.0) -> float:
         return default
 
 
+def _as_int(value: Any) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _paper_url(doi: str, url: str = "") -> str:
     if doi:
         return f"https://doi.org/{doi}"
@@ -252,10 +341,99 @@ def _collect_papers(metadata: dict[str, Any]) -> list[dict[str, Any]]:
                 "venue": str(info.get("venue") or ""),
                 "year": _parse_year(info.get("publish_date")),
                 "core": bool(info.get("is_core_journal", False)),
+                # 教师提交清单中的全部论文都是“重要代表作”
+                "representative": True,
+                "source": "submission",
+                "citation_count": _as_int(info.get("citation_count")),
+                "sources": ["submission"],
             }
         )
     papers.sort(key=lambda p: (p["year"] or 0, p["title"]), reverse=True)
     return papers
+
+
+def _paper_index_keys(paper: dict[str, Any]) -> list[str]:
+    keys: list[str] = []
+    doi = str(paper.get("doi") or "").strip().lower()
+    if doi:
+        keys.append(f"doi:{doi}")
+    title_key = _norm_title(paper.get("title"))
+    if len(title_key) >= 8:
+        keys.append(f"title:{title_key}")
+    return keys
+
+
+def _merge_catalog_papers(
+    papers: list[dict[str, Any]], catalog: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """把公开发表记录合并进教师提交论文，并按 DOI / 标题去重。
+
+    - 教师提交清单中的论文：``representative=True``（重要代表作）；
+    - 记录中额外出现的论文：``representative=False``（公开来源补充）；
+    - 同一篇论文在多个来源出现时合并引用量与来源标签。
+    """
+    merged = list(papers)
+    index: dict[str, dict[str, Any]] = {}
+    for paper in merged:
+        for key in _paper_index_keys(paper):
+            index[key] = paper
+
+    for item in catalog.get("papers") or []:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "").strip()
+        doi = str(item.get("doi") or "").strip()
+        if not title and not doi:
+            continue
+        candidate_keys = _paper_index_keys({"doi": doi, "title": title})
+        existing = next(
+            (index[key] for key in candidate_keys if key in index), None
+        )
+        incoming_citations = _as_int(item.get("citation_count"))
+        incoming_sources = [
+            str(source) for source in item.get("sources") or [] if str(source).strip()
+        ]
+        if existing is not None:
+            if incoming_citations is not None:
+                current = existing.get("citation_count")
+                if current is None or incoming_citations > current:
+                    existing["citation_count"] = incoming_citations
+            sources = set(existing.get("sources") or [])
+            sources.update(incoming_sources)
+            existing["sources"] = sorted(sources)
+            if item.get("representative"):
+                existing["representative"] = True
+            if not existing.get("venue") and item.get("venue"):
+                existing["venue"] = str(item["venue"])
+            if not existing.get("authors") and item.get("authors"):
+                existing["authors"] = [
+                    str(author) for author in item["authors"] if str(author).strip()
+                ]
+            continue
+
+        year = _parse_year(item.get("year"))
+        external = {
+            "file": "",
+            "title": title or doi,
+            "authors": [
+                str(author) for author in item.get("authors") or [] if str(author).strip()
+            ],
+            "doi": doi,
+            "url": str(item.get("url") or _paper_url(doi)),
+            "venue": str(item.get("venue") or ""),
+            "year": year,
+            "core": bool(item.get("core") or item.get("is_core_journal")),
+            "representative": bool(item.get("representative")),
+            "source": "external",
+            "citation_count": incoming_citations,
+            "sources": incoming_sources or ["external"],
+        }
+        merged.append(external)
+        for key in _paper_index_keys(external):
+            index[key] = external
+
+    merged.sort(key=lambda p: (p["year"] or 0, p["title"]), reverse=True)
+    return merged
 
 
 def _summarize(teacher: str, root: Path) -> dict[str, Any]:
@@ -263,11 +441,15 @@ def _summarize(teacher: str, root: Path) -> dict[str, Any]:
 
     metadata = _load_json(data_root / "metadata_items.json")
     papers = _collect_papers(metadata)
+    catalog = _load_json(data_root / "publication_catalog.json")
+    papers = _merge_catalog_papers(papers, catalog)
+    bohrium = _load_json(data_root / "bohrium_profile.json")
+    representative_count = sum(1 for paper in papers if paper.get("representative"))
+    external_count = max(0, len(papers) - representative_count)
     by_title = {_norm_title(p["title"]): p for p in papers}
 
     contribution = _load_log(root, f"{teacher}_contribution_output.json")
     field = _load_log(root, f"{teacher}_field_problems_output.json")
-    undergrad = _load_log(root, f"{teacher}_undergrad_projects_output.json")
 
     def find_paper(title: str) -> dict[str, Any] | None:
         key = _norm_title(title)
@@ -283,13 +465,61 @@ def _summarize(teacher: str, root: Path) -> dict[str, Any]:
         raw_directions = [raw_directions]
     directions = [str(item) for item in raw_directions if str(item).strip()]
     hot_topics = [item for item in (field.get("hot_topics") or []) if isinstance(item, dict)]
-    project_ideas = [item for item in (undergrad.get("project_ideas") or []) if isinstance(item, dict)]
-    project_by_title = {_norm_title(item.get("title")): item for item in project_ideas}
 
     rated_field = [item for item in (field.get("rated_papers") or []) if isinstance(item, dict)]
     rated_field.sort(key=lambda p: _as_float(p.get("weighted_score")), reverse=True)
-    rated_undergrad = [item for item in (undergrad.get("rated_papers") or []) if isinstance(item, dict)]
-    rated_undergrad.sort(key=lambda p: _as_float(p.get("score")), reverse=True)
+
+    contribution_summary = str(contribution.get("contribution_summary") or "")
+    field_summary = str(field.get("summary") or "")
+
+    # 报告流程末尾写入的翻译结果：只覆盖 AI 生成的叙述字段，
+    # 论文标题、作者、期刊、DOI 等保持原文。
+    i18n = _load_json(data_root / DASHBOARD_I18N_FILENAME)
+    translated = i18n.get("content") if isinstance(i18n, dict) else None
+    if isinstance(translated, dict):
+        translated_directions = translated.get("research_directions")
+        if (
+            isinstance(translated_directions, list)
+            and len(translated_directions) == len(directions)
+        ):
+            directions = [str(item) for item in translated_directions]
+
+        for key in ("contribution_summary", "field_summary"):
+            value = translated.get(key)
+            if isinstance(value, str) and value.strip():
+                if key == "contribution_summary":
+                    contribution_summary = value
+                else:
+                    field_summary = value
+
+        translated_topics = translated.get("hot_topics")
+        if isinstance(translated_topics, list) and len(translated_topics) == len(hot_topics):
+            for topic, item in zip(hot_topics, translated_topics):
+                if not isinstance(item, dict):
+                    continue
+                name = item.get("topic_name")
+                challenge = item.get("challenge")
+                if isinstance(name, str) and name.strip():
+                    topic["topic_name"] = name
+                if isinstance(challenge, str) and challenge.strip():
+                    topic["challenge"] = challenge
+
+    # 分析阶段可能把“材料不足/元数据未说明”等自我说明写进叙述字段，
+    # Dashboard 不应把这些模型思考痕迹展示给读者。
+    directions = [
+        cleaned
+        for item in directions
+        if (cleaned := strip_meta_discourse(str(item)).strip())
+    ]
+    contribution_summary = strip_meta_discourse(contribution_summary)
+    field_summary = strip_meta_discourse(field_summary)
+    for topic in hot_topics:
+        if not isinstance(topic, dict):
+            continue
+        for key in ("topic_name", "challenge"):
+            value = topic.get(key)
+            if isinstance(value, str) and value.strip():
+                topic[key] = strip_meta_discourse(value)
 
     report = root / "output" / f"{teacher}_final_report.md"
     requirements = _read_text(data_root / "teacher_requirements.md")
@@ -297,15 +527,17 @@ def _summarize(teacher: str, root: Path) -> dict[str, Any]:
     return {
         "teacher": teacher,
         "papers": papers,
+        "representative_count": representative_count,
+        "external_count": external_count,
+        "catalog": catalog,
+        "catalog_author": catalog.get("author") if isinstance(catalog.get("author"), dict) else {},
+        "catalog_stats": catalog.get("stats") if isinstance(catalog.get("stats"), dict) else {},
+        "bohrium": bohrium,
         "directions": directions,
-        "contribution_summary": str(contribution.get("contribution_summary") or ""),
+        "contribution_summary": contribution_summary,
         "hot_topics": hot_topics,
-        "field_summary": str(field.get("summary") or ""),
-        "project_summary": str(undergrad.get("summary") or ""),
-        "project_ideas": project_ideas,
-        "project_by_title": project_by_title,
+        "field_summary": field_summary,
         "rated_field": rated_field,
-        "rated_undergrad": rated_undergrad,
         "requirements": requirements,
         "report": report if report.exists() else None,
         "find_paper": find_paper,
@@ -338,22 +570,45 @@ def _year_chart(papers: list[dict[str, Any]]) -> str:
     years = [p["year"] for p in papers if p.get("year")]
     if not years:
         return '<div class="empty">暂无年份数据</div>'
-    counter = Counter(years)
+    total_counter = Counter(years)
+    representative_counter = Counter(
+        p["year"] for p in papers if p.get("year") and p.get("representative")
+    )
     low, high = min(years), max(years)
     if high - low > 15:
         low = high - 15
-    max_count = max(counter.values()) or 1
+    max_count = max(total_counter.values()) or 1
     columns = []
     for year in range(low, high + 1):
-        count = counter.get(year, 0)
-        height = max(3.0, count / max_count * 100) if count else 2.0
+        total = total_counter.get(year, 0)
+        representative = representative_counter.get(year, 0)
+        external = max(0, total - representative)
+        height = max(3.0, total / max_count * 100) if total else 2.0
+        segments = []
+        if external:
+            segments.append(
+                f'<div class="year-seg ext" style="flex:{external}"></div>'
+            )
+        if representative:
+            segments.append(
+                f'<div class="year-seg rep" style="flex:{representative}"></div>'
+            )
+        title = f"{year} 年：共 {total} 篇（重要代表作 {representative}，公开来源 {external}）"
         columns.append(
-            f'<div class="year-col" title="{year} 年：{count} 篇">'
-            f'<div class="year-count">{count or ""}</div>'
-            f'<div class="year-bar" style="height:{height:.1f}%"></div>'
+            f'<div class="year-col" title="{title}">'
+            f'<div class="year-count">{total or ""}</div>'
+            f'<div class="year-bar" style="height:{height:.1f}%">'
+            + "".join(segments)
+            + "</div>"
             f'<div class="year-label">{year}</div></div>'
         )
-    return '<div class="year-chart">' + "".join(columns) + "</div>"
+    legend = (
+        '<div class="year-legend">'
+        '<span><i class="rep"></i>重要代表作</span>'
+        '<span><i class="ext"></i>公开来源补充</span>'
+        "</div>"
+    )
+    return '<div class="year-chart">' + "".join(columns) + "</div>" + legend
 
 
 def _venue_chart(papers: list[dict[str, Any]]) -> str:
@@ -372,14 +627,15 @@ def _venue_chart(papers: list[dict[str, Any]]) -> str:
     return "".join(rows)
 
 
-def _donut(core: int, total: int) -> str:
-    pct = (core / total * 100) if total else 0
+def _donut(representative: int, total: int) -> str:
+    pct = (representative / total * 100) if total else 0
+    external = max(total - representative, 0)
     return (
         f'<div class="donut-wrap"><div class="donut" style="--pct:{pct:.1f}">'
-        f'<div class="hole"><b>{core}</b><span>核心期刊</span></div></div>'
-        f'<div class="legend"><p><span style="background:#3056d3"></span>核心期刊 {core} 篇</p>'
-        f'<p><span style="background:#e9eef8"></span>其他 {max(total - core, 0)} 篇</p>'
-        f'<p>核心占比 <b>{pct:.0f}%</b></p></div></div>'
+        f'<div class="hole"><b>{representative}</b><span>重要代表作</span></div></div>'
+        f'<div class="legend"><p><span style="background:#3056d3"></span>重要代表作 {representative} 篇</p>'
+        f'<p><span style="background:#d9f2ec"></span>公开来源补充 {external} 篇</p>'
+        f'<p>代表作占比 <b>{pct:.0f}%</b></p></div></div>'
     )
 
 
@@ -521,53 +777,6 @@ def _field_papers_html(papers: list[dict[str, Any]], find_paper) -> str:
     return '<div class="papers">' + "".join(cards) + "</div>"
 
 
-def _projects_html(data: dict[str, Any]) -> str:
-    ideas = data["project_ideas"]
-    rated = data["rated_undergrad"]
-    by_title = data["project_by_title"]
-    find_paper = data["find_paper"]
-    if not ideas and not rated:
-        return '<div class="empty">尚未生成本科生项目建议，请先运行报告流程。</div>'
-
-    cards = []
-    seen: set[str] = set()
-    for item in ideas:
-        title = str(item.get("title") or "")
-        key = _norm_title(title)
-        if key in seen:
-            continue
-        seen.add(key)
-        matched = find_paper(title)
-        url = (matched or {}).get("url") or ""
-        title_html = f'<a href="{_esc(url)}" target="_blank" rel="noopener">{_esc(title)}</a>' if url else _esc(title)
-        cards.append(
-            f'<div class="project"><span class="tag green">项目建议</span>'
-            f'<h4 style="margin-top:8px">{title_html}</h4>'
-            f'<p>{_esc(item.get("idea") or "")}</p></div>'
-        )
-    if not cards:
-        for paper in rated[:3]:
-            title = str(paper.get("title") or "")
-            matched = find_paper(title)
-            url = (matched or {}).get("url") or ""
-            title_html = f'<a href="{_esc(url)}" target="_blank" rel="noopener">{_esc(title)}</a>' if url else _esc(title)
-            idea = (by_title.get(_norm_title(title)) or {}).get("idea") or paper.get("justification") or ""
-            cards.append(
-                f'<div class="project"><span class="tag green">候选论文</span>'
-                f'<h4 style="margin-top:8px">{title_html}</h4><p>{_esc(idea)}</p></div>'
-            )
-    if len(cards) <= 6:
-        return "".join(cards)
-    return (
-        "".join(cards[:6])
-        + '<details style="margin-top:12px"><summary style="cursor:pointer;color:var(--accent);'
-        'font-weight:700;font-size:13px">展开其余 '
-        f"{len(cards) - 6} 条项目建议</summary><div style=\"margin-top:12px\">"
-        + "".join(cards[6:])
-        + "</div></details>"
-    )
-
-
 def _paper_table(papers: list[dict[str, Any]]) -> str:
     if not papers:
         return '<div class="empty">暂无论文数据。</div>'
@@ -582,16 +791,25 @@ def _paper_table(papers: list[dict[str, Any]]) -> str:
             author_line = f'<div class="sub" style="margin:3px 0 0">{_esc("、".join(authors[:3]))}'
             author_line += " 等" if len(authors) > 3 else ""
             author_line += "</div>"
-        badge = '<span class="tag green">核心</span>' if paper["core"] else ""
+        badges = []
+        if paper.get("representative"):
+            badges.append('<span class="tag green">重要代表作</span>')
+        else:
+            badges.append('<span class="tag blue">公开来源</span>')
+        if paper.get("core"):
+            badges.append('<span class="tag warm">核心</span>')
+        citations = paper.get("citation_count")
+        citation_text = str(citations) if isinstance(citations, int) else "—"
         rows.append(
             f'<tr><td style="white-space:nowrap">{paper["year"] or "—"}</td>'
             f"<td>{title}{author_line}</td>"
             f'<td>{_esc(paper["venue"] or "—")}</td>'
-            f'<td style="white-space:nowrap">{badge}</td></tr>'
+            f'<td style="white-space:nowrap">{citation_text}</td>'
+            f'<td style="white-space:nowrap">{"".join(badges)}</td></tr>'
         )
     return (
         '<div class="table-wrap"><table><thead><tr><th>年份</th><th>论文</th>'
-        "<th>期刊 / 会议</th><th>标识</th></tr></thead><tbody>"
+        "<th>期刊 / 会议</th><th>引用</th><th>标识</th></tr></thead><tbody>"
         + "".join(rows)
         + "</tbody></table></div>"
     )
@@ -605,10 +823,136 @@ def _paper_table(papers: list[dict[str, Any]]) -> str:
 def render_dashboard(data: dict[str, Any]) -> str:
     teacher = data["teacher"]
     papers = data["papers"]
+    representative_papers = [p for p in papers if p.get("representative")]
+    external_papers = [p for p in papers if not p.get("representative")]
+    representative_count = data.get(
+        "representative_count", len(representative_papers)
+    )
+    external_count = data.get("external_count", len(external_papers))
     years = [p["year"] for p in papers if p.get("year")]
-    core = sum(1 for p in papers if p["core"])
+    core = sum(1 for p in representative_papers if p["core"])
     year_range = f"{min(years)}–{max(years)}" if years else "—"
     generated = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+    catalog_author = data.get("catalog_author") or {}
+    author_name = str(catalog_author.get("title") or "").strip()
+    author_institutions = [
+        str(item) for item in catalog_author.get("institutions") or [] if str(item).strip()
+    ]
+    author_meta = ""
+    if author_name:
+        institution_text = "、".join(author_institutions[:2])
+        author_meta = (
+            f"<span>公开学术档案 <b>{_esc(author_name)}</b>"
+            + (f" · {_esc(institution_text)}" if institution_text else "")
+            + "</span>"
+        )
+
+    if representative_papers:
+        paper_blocks = [
+            '<h3>重要代表作</h3>'
+            '<div class="sub">教师提交清单中的全部论文</div>'
+            + _paper_table(representative_papers)
+        ]
+    else:
+        paper_blocks = []
+    if external_papers:
+        external_table = _paper_table(external_papers)
+        if representative_papers:
+            paper_blocks.append(
+                '<details style="margin-top:20px"><summary style="cursor:pointer;'
+                'color:var(--accent);font-weight:700;font-size:13px">'
+                f"展开 {len(external_papers)} 篇公开来源补充论文</summary>"
+                f'<div style="margin-top:12px">{external_table}</div></details>'
+            )
+        else:
+            paper_blocks.append(
+                '<h3>公开来源补充论文</h3>' + external_table
+            )
+    if not paper_blocks:
+        paper_blocks.append(_paper_table([]))
+    paper_list_block = "".join(paper_blocks)
+
+    bohrium = data.get("bohrium") if isinstance(data.get("bohrium"), dict) else {}
+    bohrium_block = ""
+    if bohrium.get("scholar_id"):
+        b_name = bohrium.get("name_zh") or bohrium.get("name_en") or teacher
+        b_inst = bohrium.get("institution_zh") or bohrium.get("institution_en") or ""
+        b_url = str(bohrium.get("scholar_url") or "").strip() or (
+            f"https://www.bohrium.com/scholar/{bohrium['scholar_id']}"
+        )
+        b_metrics = []
+        for value, label in (
+            (bohrium.get("paper_count"), "Bohrium 收录论文"),
+            (bohrium.get("citation_count"), "引用"),
+            (bohrium.get("h_index"), "h-index"),
+        ):
+            if value is not None:
+                b_metrics.append(
+                    '<div><div class="value" style="font-size:24px;font-weight:800">'
+                    f"{_esc(value)}</div>"
+                    f'<div class="sub" style="margin:0">{label}</div></div>'
+                )
+        b_tags = "".join(
+            f'<span class="tag blue">{_esc(item)}</span>'
+            for item in (bohrium.get("research_directions") or [])[:12]
+        )
+        b_edu = "".join(
+            f"<li>{_esc(item)}</li>" for item in (bohrium.get("education") or [])
+        )
+        b_work = "".join(
+            f"<li>{_esc(item)}</li>"
+            for item in (bohrium.get("work_experience") or [])
+        )
+        experience_html = ""
+        if b_edu:
+            experience_html += f"<b>教育</b><ul>{b_edu}</ul>"
+        if b_work:
+            experience_html += f"<b>工作</b><ul>{b_work}</ul>"
+        if not experience_html:
+            experience_html = '<div class="empty">Bohrium 未提供教育/工作经历。</div>'
+        bohrium_block = f"""
+  <section>
+    <div class="section-head"><h2>公开学术档案 · Bohrium</h2>
+    <span class="hint">外部公开数据，仅作补充</span></div>
+    <div class="grid split">
+      <div class="card">
+        <h3>{_esc(b_name)}</h3>
+        <div class="sub">{_esc(b_inst)} · Bohrium ID {_esc(bohrium.get('scholar_id'))}</div>
+        <div style="display:flex;gap:28px;flex-wrap:wrap;margin:6px 0 16px">
+          {''.join(b_metrics)}
+        </div>
+        <div>{b_tags}</div>
+        <p style="margin:16px 0 0"><a href="{_esc(b_url)}" target="_blank" rel="noopener">查看 Bohrium 档案 →</a></p>
+      </div>
+      <div class="card">
+        <h3>教育与工作经历</h3>
+        <div class="sub">Bohrium 公开档案</div>
+        {experience_html}
+      </div>
+    </div>
+  </section>
+"""
+
+    source_parts = ["教师提交的论文与课题组说明"]
+    if external_count:
+        source_parts.append(
+            "公开学术记录（OpenAlex / Crossref / Semantic Scholar / ORCID）"
+        )
+    if bohrium.get("scholar_id"):
+        source_parts.append("Bohrium 公开学者档案")
+    source_note = (
+        "数据来源：" + " · ".join(source_parts)
+        + f" · 生成时间 {_esc(generated)} · 本页面为静态文件，不加载外部脚本。"
+    )
+    external_disclaimer = (
+        '<p class="summary-note" style="margin-top:14px">公开来源论文来自公开学术数据库，'
+        "可能包含同名作者；重要代表作以教师提交清单为准。"
+        + (" Bohrium 数据为公开档案快照。" if bohrium.get("scholar_id") else "")
+        + "</p>"
+        if external_count
+        else ""
+    )
 
     report_link = ""
     if data["report"] is not None:
@@ -625,7 +969,6 @@ def render_dashboard(data: dict[str, Any]) -> str:
     )
 
     hot_topics = data["hot_topics"]
-    projects = data["project_ideas"]
 
     html_doc = f"""<!doctype html>
 <html lang="zh-CN">
@@ -640,10 +983,11 @@ def render_dashboard(data: dict[str, Any]) -> str:
   <div class="eyebrow">ACADEMIC PROFILE · DASHBOARD</div>
   <h1>{_esc(teacher)}<span>教授学术画像</span></h1>
   <div class="hero-meta">
-    <span>论文 <b>{len(papers)}</b> 篇</span>
+    <span>全部论文 <b>{len(papers)}</b> 篇</span>
+    <span>重要代表作 <b>{representative_count}</b> 篇</span>
+    <span>公开来源补充 <b>{external_count}</b> 篇</span>
     <span>年份跨度 <b>{_esc(year_range)}</b></span>
-    <span>研究方向 <b>{len(data["directions"])}</b> 个</span>
-    <span>数据更新 <b>{_esc(generated)}</b></span>
+    {author_meta}
   </div>
   <div class="hero-actions">
     {report_link}
@@ -652,15 +996,18 @@ def render_dashboard(data: dict[str, Any]) -> str:
 </header>
 <main>
   <section class="kpis">
-    {_kpi(len(papers), "代表性论文", _ACCENTS[0])}
-    {_kpi(core, "核心期刊论文", _ACCENTS[1])}
-    {_kpi(year_range, "发表年份跨度", _ACCENTS[2])}
-    {_kpi(len(data["directions"]), "主要研究方向", _ACCENTS[3])}
+    {_kpi(len(papers), "全部论文", _ACCENTS[0])}
+    {_kpi(representative_count, "重要代表作", _ACCENTS[1])}
+    {_kpi(external_count, "公开来源补充", _ACCENTS[2])}
+    {_kpi(core, "核心期刊代表作", _ACCENTS[3])}
+    {_kpi(year_range, "发表年份跨度", _ACCENTS[4])}
+    {_kpi(len(data["directions"]), "主要研究方向", _ACCENTS[1])}
     {_kpi(len(hot_topics), "领域热点问题", _ACCENTS[4])}
-    {_kpi(len(projects), "本科生项目建议", _ACCENTS[1])}
   </section>
 
   {requirement_block}
+
+  {bohrium_block}
 
   <section>
     <div class="section-head"><h2>研究方向</h2>
@@ -671,9 +1018,9 @@ def render_dashboard(data: dict[str, Any]) -> str:
         {_directions_html(data["directions"])}
       </div>
       <div class="card">
-        <h3>代表性论文</h3>
+        <h3>重要代表作</h3>
         <div class="sub">按发表时间排序，点击标题查看原文</div>
-        {_paper_table(papers[:6])}
+        {_paper_table(representative_papers[:6] or papers[:6])}
       </div>
     </div>
   </section>
@@ -681,14 +1028,17 @@ def render_dashboard(data: dict[str, Any]) -> str:
   <section class="grid two">
     <div class="card">
       <h3>论文年度分布</h3>
-      <div class="sub">按发表年份统计代表作数量</div>
+      <div class="sub">全部论文按发表年份统计，颜色区分来源</div>
       {_year_chart(papers)}
     </div>
     <div class="card">
-      <h3>期刊结构</h3>
-      <div class="sub">核心期刊占比与主要发表平台</div>
-      {_donut(core, len(papers))}
-      <div style="margin-top:18px">{_venue_chart(papers)}</div>
+      <h3>论文来源结构</h3>
+      <div class="sub">教师提交清单与公开学术记录</div>
+      {_donut(representative_count, len(papers))}
+      <div style="margin-top:18px">
+        <div class="sub" style="margin-bottom:8px">主要发表平台（全部论文）</div>
+        {_venue_chart(papers)}
+      </div>
     </div>
   </section>
 
@@ -708,24 +1058,14 @@ def render_dashboard(data: dict[str, Any]) -> str:
     </div>
   </section>
 
-  <section>
-    <div class="section-head"><h2>本科生可参与的研究项目</h2>
-    <span class="hint">结合课题组方向与论文可行性</span></div>
-    <div class="card">
-      {_summary_note(data["project_summary"])}
-      {_projects_html(data)}
-    </div>
-  </section>
-
   <section id="papers">
-    <div class="section-head"><h2>代表性论文清单</h2>
-    <span class="hint">共 {len(papers)} 篇 · DOI 链接可直达原文</span></div>
-    <div class="card">{_paper_table(papers)}</div>
+    <div class="section-head"><h2>全部论文清单</h2>
+    <span class="hint">共 {len(papers)} 篇 · 重要代表作 {representative_count} 篇 · 公开来源补充 {external_count} 篇 · DOI 链接可直达原文</span></div>
+    <div class="card">{paper_list_block}{external_disclaimer}</div>
   </section>
 </main>
 <footer>
-  数据来源：教师提交的论文与课题组说明 · 生成时间 {_esc(generated)} ·
-  本页面为静态文件，不加载外部脚本。
+  {source_note}
 </footer>
 </body>
 </html>
